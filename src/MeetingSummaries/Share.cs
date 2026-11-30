@@ -165,8 +165,13 @@ public static partial class Share
     [GeneratedRegex(@"^## (?<name>.+?)[ \t]*$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex SectionHeading();
 
-    [GeneratedRegex(@"^shared:[ \t]*\[(?<items>[^\]\n]*)\][ \t]*$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    /// <summary>The frontmatter's shared: line, a trailing YAML comment allowed (kept when the line is rewritten).</summary>
+    [GeneratedRegex(@"^shared:[ \t]*\[(?<items>[^\]\n]*)\](?<comment>[ \t]*#[^\n]*?)?[ \t]*$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex SharedLine();
+
+    /// <summary>A shared: entry that says which part of a split meeting's transcript went ("transcript part2 ...").</summary>
+    [GeneratedRegex(@"^transcript[ \t]+part(?<n>\d+)(?![0-9A-Za-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PartEntry();
 
     [GeneratedRegex(@"^[ \t]*- \*\*\[(?:Noted|Check)\]", RegexOptions.CultureInvariant)]
     private static partial Regex ReviewBullet();
@@ -318,12 +323,40 @@ public static partial class Share
             return text;
         var line = SharedLine().Match(front);
         var updated = line.Success
-            ? front[..line.Index] + $"shared: [{string.Join(", ", SharedEntries(text).Append(entry))}]" + front[(line.Index + line.Length)..]
+            ? front[..line.Index] + $"shared: [{string.Join(", ", SharedEntries(text).Append(entry))}]{line.Groups["comment"].Value}"
+              + front[(line.Index + line.Length)..]
             : front[..front.LastIndexOf("---", StringComparison.Ordinal)] + $"shared: [{entry}]\n---" + front[(front.LastIndexOf("---", StringComparison.Ordinal) + 3)..];
         return updated + text[front.Length..];
     }
 
     public static string Entry(string kind, DateTime at) => $"{kind} {at.ToString("yyyy-MM-dd HH:mm", En)}";
+
+    /// <summary>What a post is called on the summary's shared: line: a part of a split meeting's transcript says which
+    /// ("transcript part2"), since the parts share one summary; anything else is its kind ("transcript", "summary").</summary>
+    public static string Label(string kind, string transcript) =>
+        kind == "transcript" && Draft.PartNumber(transcript) is { } part ? $"transcript part{part}" : kind;
+
+    /// <summary>Why a summary's shared: entries stop this transcript being posted on request, or null if they don't.
+    /// A part is stopped only by its own part's entry, or by a plain "transcript" entry, which doesn't say which part
+    /// went; any other transcript is stopped by any transcript entry.</summary>
+    private static string? SummarySaysPosted(List<string> entries, string transcript, string summaryRel)
+    {
+        var transcriptEntries = entries.Where(e => e.Contains("transcript", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (Draft.PartNumber(transcript) is not { } part)
+            return transcriptEntries.FirstOrDefault() is { } any
+                ? $"Already posted: {summaryRel} says so in its frontmatter (shared: {any}). Not posted again."
+                : null;
+        int? PartOf(string entry) => PartEntry().Match(entry) is { Success: true } m
+            && int.TryParse(m.Groups["n"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+        if (transcriptEntries.FirstOrDefault(e => PartOf(e) == part) is { } same)
+            return $"Already posted: {summaryRel} says so in its frontmatter (shared: {same}). Not posted again.";
+        if (transcriptEntries.FirstOrDefault(e => PartOf(e) is null) is { } plain)
+            return $"Not posted: {summaryRel} records a transcript post without saying which part (shared: {plain}), and this "
+                   + $"is part {part} of a meeting recorded in parts. share_state is the record for each part, and has none for this one: "
+                   + $"look in the meeting's chat, and if part {part} isn't there, change that entry to say which part went "
+                   + "(transcript part<n> ...) and ask again.";
+        return null;
+    }
 
     public static List<SharedRecord> LoadState(Config config)
     {
@@ -363,7 +396,7 @@ public static partial class Share
             return summary;
         var wanted = relTranscripts.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var record in LoadState(config).Where(r => wanted.Contains(r.Transcript)))
-            summary = WithShared(summary, $"{record.Kind} {record.At}");
+            summary = WithShared(summary, $"{Label(record.Kind, record.Transcript)} {record.At}");
         return summary;
     }
 
@@ -572,11 +605,12 @@ public static partial class Share
         if (!File.Exists(summary))
             return null;
         var text = PyStr.ReadText(summary);
-        var updated = WithShared(text, $"{kind} {stamp}");
+        var entry = $"{Label(kind, rel)} {stamp}";
+        var updated = WithShared(text, entry);
         if (updated != text.Replace("\r\n", "\n"))
         {
             PyStr.WriteText(summary, updated);
-            log($"  recorded in {config.Relative(summary)}: shared: {kind} {stamp}");
+            log($"  recorded in {config.Relative(summary)}: shared: {entry}");
         }
         return summary;
     }
@@ -620,16 +654,16 @@ public static partial class Share
         }
 
         // Never twice: the state file, or a summary whose shared: line says so (a post made by hand is recorded only there).
+        // A meeting recorded in parts has one summary, so its entries say which part went.
         if (StateRecord(config, rel) is { } record)
         {
             output.WriteLine($"Already posted: share_state records the transcript posted to its meeting's chat at {record.At}. Not posted again.");
             return 1;
         }
         var summary = Draft.SummaryPath(config, file);
-        if (File.Exists(summary)
-            && SharedEntries(PyStr.ReadText(summary)).FirstOrDefault(e => e.Contains("transcript", StringComparison.OrdinalIgnoreCase)) is { } entry)
+        if (File.Exists(summary) && SummarySaysPosted(SharedEntries(PyStr.ReadText(summary)), file, config.Relative(summary)) is { } posted)
         {
-            output.WriteLine($"Already posted: {config.Relative(summary)} says so in its frontmatter (shared: {entry}). Not posted again.");
+            output.WriteLine(posted);
             return 1;
         }
 
@@ -706,11 +740,11 @@ public static partial class Share
         }
 
         var now = host.Now();
-        var stamp = now.ToString("yyyy-MM-dd HH:mm", En);
+        var entry = $"{Label("transcript", rel)} {now.ToString("yyyy-MM-dd HH:mm", En)}";
         var recordedIn = Recorded(config, file, rel, "transcript", check.Found!.ChatId!, now, log);
         output.WriteLine(recordedIn is null
-            ? $"Recorded in share_state (transcript {stamp}); the summary, when it's drafted, carries it in."
-            : $"Recorded in share_state and in {config.Relative(recordedIn)}: shared: transcript {stamp}");
+            ? $"Recorded in share_state ({entry}); the summary, when it's drafted, carries it in."
+            : $"Recorded in share_state and in {config.Relative(recordedIn)}: shared: {entry}");
         log($"{rel}: transcript posted to the meeting's chat on request ({rule.Why})");
         return 0;
     }

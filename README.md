@@ -233,7 +233,9 @@ other reason, it's a **`share/failed`** item and a notification. A held summary 
 
 - **Each post is recorded** in `share_state` (transcript, kind, chat, time), and **as a `shared:` line in the summary's
   frontmatter**: `shared: [transcript 2026-11-12 09:42, summary 2026-11-12 16:05]`. A transcript posted before its
-  summary exists is carried into the draft when it's written.
+  summary exists is carried into the draft when it's written. **A meeting recorded in parts** (`x-part1.md`,
+  `x-part2.md`) has one summary, so its entries say which part went: `transcript part2 2026-11-12 10:15` (1.6.1). A
+  trailing comment on the line (`]   # posted by hand`) is allowed and kept.
 - **A transcript is posted once**: the state says it was. **A summary is posted once**: its frontmatter says it was,
   and `share summary` says how to correct it instead (`teams-post edit` on its message file in `share_folder`).
   teams-post also refuses a file twice in a chat.
@@ -261,7 +263,10 @@ Everything else is the hook's: the meeting and its chat found the same way, **th
 1:1, never_terms, external attendees, not in the calendar, no chat, no Files.ReadWrite), the same one-line message and
 attachment name, the same record. **It's never posted twice:** it refuses if `share_state` records the transcript
 posted, or if its summary's `shared:` line has a transcript entry (which is how a post made by hand can be recorded),
-and says which. It needs `teams_post`, even with no rule.
+and says which. **For a part, only that part's entry stops it** (`transcript part2 ...`); a plain `transcript <time>`
+entry on a split meeting's summary doesn't say which part went, so it refuses and says so: `share_state` is the record
+per part, so look in the chat, and if the part isn't there, make the entry say which part went. It needs `teams_post`,
+even with no rule.
 
 ```
 meeting-summaries share transcript meetings/ad-hoc/2026-11-27.md          # checks, then teams-post's preview

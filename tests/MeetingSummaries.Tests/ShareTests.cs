@@ -482,6 +482,108 @@ public sealed class ShareTests : IDisposable
         Assert.Empty(Share.LoadState(ws.Config));
     }
 
+    [Fact]
+    public void A_transcript_not_in_parts_is_stopped_by_any_transcript_entry()
+    {
+        Workspace.Write(SummaryPath, Finalised.Replace("data-sensitivity: Nothing personal.\n",
+            "data-sensitivity: Nothing personal.\nshared: [transcript part1 2026-11-10 10:00]\n"));
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: meetings/weekly-sync/summaries/2026-11-12.md says so in its frontmatter (shared: transcript part1 2026-11-10 10:00).", output);
+        Assert.Empty(ws.ToolRuns);
+    }
+
+    // ---------------------------------------------------------------- a meeting recorded in parts (1.6.1)
+
+    private string PartPath(int n) => Path.Combine(ws.Work, "meetings", "weekly-sync", $"2026-11-12-part{n}.md");
+
+    private void WriteParts()
+    {
+        File.Delete(TranscriptPath);
+        Workspace.Write(PartPath(1), TranscriptText);
+        Workspace.Write(PartPath(2), TranscriptText);
+    }
+
+    private string SummaryWith(string shared) =>
+        Finalised.Replace("data-sensitivity: Nothing personal.\n", $"data-sensitivity: Nothing personal.\nshared: [{shared}]\n");
+
+    [Fact]
+    public void On_request_each_part_goes_once_and_says_which_part_it_was()
+    {
+        WriteParts();
+        Workspace.Write(SummaryPath, Finalised);
+
+        var (code, output) = ShareTranscript(ws, PartPath(1), "--yes");
+        Assert.Equal(0, code);
+        Assert.Contains("Recorded in share_state and in meetings/weekly-sync/summaries/2026-11-12.md: shared: transcript part1 2026-11-12 09:30", output);
+
+        // part 1's entry doesn't stop part 2
+        (code, output) = ShareTranscript(ws, PartPath(2), "--yes");
+        Assert.Equal(0, code);
+        Assert.Equal(2, ws.ToolRuns.Count);
+        Assert.Equal(["transcript part1 2026-11-12 09:30", "transcript part2 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+        Assert.Equal(["meetings/weekly-sync/2026-11-12-part1.md", "meetings/weekly-sync/2026-11-12-part2.md"],
+            Share.LoadState(ws.Config).Select(r => r.Transcript));
+
+        // part 2 again: share_state stops it
+        (code, output) = ShareTranscript(ws, PartPath(2), "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: share_state records the transcript posted", output);
+        Assert.Equal(2, ws.ToolRuns.Count);
+    }
+
+    [Fact]
+    public void On_request_a_part_the_summary_says_was_posted_isnt_posted_again_but_another_part_is()
+    {
+        WriteParts();
+        Workspace.Write(SummaryPath, SummaryWith("transcript part2 2026-11-10 10:00"));
+
+        var (code, output) = ShareTranscript(ws, PartPath(2), "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: meetings/weekly-sync/summaries/2026-11-12.md says so in its frontmatter (shared: transcript part2 2026-11-10 10:00).", output);
+        Assert.Empty(ws.ToolRuns);
+
+        (code, _) = ShareTranscript(ws, PartPath(1), "--yes");
+        Assert.Equal(0, code);
+        Assert.Equal(["transcript part2 2026-11-10 10:00", "transcript part1 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+    }
+
+    [Fact]
+    public void On_request_a_plain_transcript_entry_on_a_split_meetings_summary_is_ambiguous_and_refused()
+    {
+        WriteParts();
+        Workspace.Write(SummaryPath, SummaryWith("transcript 2026-11-10 10:00"));
+        var (code, output) = ShareTranscript(ws, PartPath(2), "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Not posted: meetings/weekly-sync/summaries/2026-11-12.md records a transcript post without saying which part "
+                        + "(shared: transcript 2026-11-10 10:00), and this is part 2 of a meeting recorded in parts. share_state is the record "
+                        + "for each part, and has none for this one", output);
+        Assert.Empty(ws.ToolRuns);
+        Assert.Empty(ws.Meetings.Asked);
+        Assert.Empty(Share.LoadState(ws.Config));
+    }
+
+    [Fact]
+    public void The_hook_records_which_part_it_posted()
+    {
+        WriteParts();
+        Workspace.Write(SummaryPath, Finalised);
+        Assert.Equal(0, Hook(null, PartPath(2)));
+        Assert.Single(ws.ToolRuns);
+        Assert.Equal(["transcript part2 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+    }
+
+    [Fact]
+    public void Parts_posted_before_the_summary_are_carried_into_the_draft_by_part()
+    {
+        WriteParts();
+        Assert.Equal(0, Hook(null, PartPath(1), PartPath(2)));
+        Assert.Equal(2, ws.ToolRuns.Count);
+        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("../2026-11-06.md", "[../2026-11-12-part1.md, ../2026-11-12-part2.md]"));
+        Assert.Equal("written", MeetingSummaries.Draft.WriteDraft(ws.Config, PartPath(1), ws.Log.Add, ws.Host()));
+        Assert.Equal(["transcript part1 2026-11-12 09:30", "transcript part2 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+    }
+
     [Theory]
     [InlineData("one-to-one", "it's a 1:1")]
     [InlineData("never-term", "a need-to-know term appears in it (never_terms[1])")]
@@ -622,6 +724,17 @@ public sealed class ShareTests : IDisposable
         var twice = Share.WithShared(Share.WithShared(once, "summary 2026-11-12 16:05"), "transcript 2026-11-12 09:30");
         Assert.Equal(["transcript 2026-11-12 09:30", "summary 2026-11-12 16:05"], Share.SharedEntries(twice));
         Assert.Equal("no frontmatter", Share.WithShared("no frontmatter", "x"));
+    }
+
+    [Fact]
+    public void A_shared_line_with_a_trailing_comment_is_read_and_its_comment_kept()
+    {
+        var summary = Finalised.Replace("data-sensitivity: Nothing personal.\n",
+            "data-sensitivity: Nothing personal.\nshared: [transcript part1 2026-11-12 09:30]   # part 1 posted by hand\n");
+        Assert.Equal(["transcript part1 2026-11-12 09:30"], Share.SharedEntries(summary));
+        var updated = Share.WithShared(summary, "transcript part2 2026-11-12 10:15");
+        Assert.Contains("\nshared: [transcript part1 2026-11-12 09:30, transcript part2 2026-11-12 10:15]   # part 1 posted by hand\n---\n", updated);
+        Assert.Equal(["transcript part1 2026-11-12 09:30", "transcript part2 2026-11-12 10:15"], Share.SharedEntries(updated));
     }
 }
 

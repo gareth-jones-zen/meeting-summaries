@@ -65,6 +65,13 @@ public static partial class Draft
         return found.Count > 0 ? found : [transcript];
     }
 
+    /// <summary>Which part of a split meeting a transcript is (x-part2.md: 2), or null if it isn't one.</summary>
+    public static int? PartNumber(string transcript) =>
+        Part().Match(Paths.Stem(transcript)) is { Success: true } match
+            && int.TryParse(match.Groups["n"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+            ? n
+            : null;
+
     /// <summary>Where a transcript's summary goes: summaries/ beside it, named for the meeting (without -partN).</summary>
     public static string SummaryPath(Config config, string transcript)
     {
