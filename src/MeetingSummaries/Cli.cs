@@ -17,7 +17,9 @@ namespace MeetingSummaries;
 ///     meeting-summaries autostart on           work through queued drafts every 15 minutes (off, status)
 ///     meeting-summaries run-queue              work through queued drafts now (what the hook and the task run)
 ///     meeting-summaries share summary &lt;summary&gt; [--yes]   preview (or post) a finalised summary's attendee version
-///                                              to its meeting's chat, if a [[share]] rule opts the meeting in (1.5.0)</summary>
+///                                              to its meeting's chat, if a [[share]] rule opts the meeting in (1.5.0)
+///     meeting-summaries share transcript &lt;transcript&gt; [--yes] [--external]   preview (or post) a transcript to its
+///                                              meeting's chat on request, rule or not (1.6.0)</summary>
 public static class Cli
 {
     /// <summary>From the build (Directory.Build.props, or the release's -p:Version from its tag).</summary>
@@ -41,6 +43,10 @@ public static class Cli
             meeting-summaries share summary <summary> [--yes]
                                                      preview (or, with --yes, post) a finalised summary's attendee
                                                      version to its meeting's chat, if a [[share]] rule opts it in
+            meeting-summaries share transcript <transcript> [--yes] [--external]
+                                                     preview (or, with --yes, post) a transcript to its meeting's
+                                                     chat because you ask, rule or not; --external allows
+                                                     attendees outside org_domains
         """;
 
     private static int Bad(SummariesHost host, string message)
@@ -238,12 +244,16 @@ public static class Cli
         }
     }
 
-    /// <summary>share summary &lt;summary&gt; [--yes].</summary>
+    private const string ShareUsage =
+        "usage: meeting-summaries share summary <summary> [--yes] | share transcript <transcript> [--yes] [--external]";
+
+    /// <summary>share summary &lt;summary&gt; [--yes]; share transcript &lt;transcript&gt; [--yes] [--external] (1.6.0).</summary>
     private static int ShareCommand(List<string> rest, string? configPath, SummariesHost host)
     {
         var yes = rest.Remove("--yes");
-        if (rest.Count != 2 || rest[0] != "summary" || rest[1].StartsWith('-'))
-            return Bad(host, "usage: meeting-summaries share summary <summary> [--yes]");
+        var external = rest.Remove("--external");
+        if (rest.Count != 2 || rest[0] is not ("summary" or "transcript") || rest[1].StartsWith('-') || (external && rest[0] == "summary"))
+            return Bad(host, ShareUsage);
         Config config;
         try
         {
@@ -255,7 +265,9 @@ public static class Cli
             return 2;
         }
         var log = Logger.Create(config.LogFile, null, stampEcho: false);
-        return Share.Summary(config, rest[1], yes, log, host);
+        return rest[0] == "transcript"
+            ? Share.TranscriptOnRequest(config, rest[1], yes, external, log, host)
+            : Share.Summary(config, rest[1], yes, log, host);
     }
 
     private static string? FirstTruthy(params JsonNode?[] values) =>

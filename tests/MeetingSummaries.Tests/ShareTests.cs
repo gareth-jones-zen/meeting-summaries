@@ -386,6 +386,212 @@ public sealed class ShareTests : IDisposable
         Assert.Empty(Share.SharedEntries(Workspace.Read(SummaryPath)));
     }
 
+    // ---------------------------------------------------------------- the transcript, on request (1.6.0)
+
+    private static (int Code, string Output) ShareTranscript(Workspace on, string transcript, params string[] extra)
+    {
+        var output = new StringWriter();
+        var code = Cli.Run(["--config", on.Config.Path, "share", "transcript", transcript, .. extra], on.Host(output));
+        return (code, output.ToString().Replace("\r\n", "\n"));
+    }
+
+    private (int Code, string Output) ShareTranscript(params string[] extra) => ShareTranscript(ws, TranscriptPath, extra);
+
+    private static Workspace NoRule()
+    {
+        var plain = new Workspace(Settings);
+        Workspace.Write(Path.Combine(plain.Work, "meetings", "weekly-sync", "2026-11-12.md"), TranscriptText);
+        plain.Meetings.Answer = Meeting();
+        return plain;
+    }
+
+    [Fact]
+    public void On_request_with_no_rule_it_previews_with_the_defaults_then_posts_once_and_records_it()
+    {
+        using var plain = NoRule();
+        var transcript = Path.Combine(plain.Work, "meetings", "weekly-sync", "2026-11-12.md");
+        var message = Path.Combine(plain.Dir, "share", "weekly-sync-2026-11-12-transcript.md");
+
+        // the preview: every check, teams-post without --yes, nothing recorded
+        var (code, output) = ShareTranscript(plain, transcript);
+        Assert.Equal(0, code);
+        var (argv, cwd) = Assert.Single(plain.ToolRuns);
+        Assert.Equal(["C:/tools/teams-post.exe", "--config", "teams-post.toml", "post", "--chat", Chat, message,
+            "--attach", transcript, "--name", "Weekly sync 2026-11-12 transcript.md"], argv);
+        Assert.Equal(plain.Dir, cwd);
+        Assert.Contains("On request: no [[share]] rule names this meeting, so the transcript goes as filed.", output);
+        Assert.Contains("Sent 1763370000001.", output);   // teams-post's own output, passed through
+        Assert.Contains("Previewed: nothing sent.", output);
+        Assert.Equal("Transcript of Weekly sync, 12 Nov 2026: speech-to-text, so names and terms may be wrong\n", Workspace.Read(message));
+        Assert.Empty(Share.LoadState(plain.Config));
+
+        // --yes posts it and records it
+        (code, output) = ShareTranscript(plain, transcript, "--yes");
+        Assert.Equal(0, code);
+        Assert.Equal("--yes", plain.ToolRuns[^1].Argv[^1]);
+        var record = Assert.Single(Share.LoadState(plain.Config));
+        Assert.Equal(("meetings/weekly-sync/2026-11-12.md", "transcript", Chat, "2026-11-12 09:30"), (record.Transcript, record.Kind, record.Chat, record.At));
+        Assert.Contains("Recorded in share_state (transcript 2026-11-12 09:30)", output);
+
+        // never twice
+        (code, output) = ShareTranscript(plain, transcript, "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: share_state records the transcript posted to its meeting's chat at 2026-11-12 09:30.", output);
+        Assert.Equal(2, plain.ToolRuns.Count);
+
+        // a hold is said there and then: nothing queued, nothing notified
+        Assert.False(File.Exists(Path.Combine(plain.Dir, "pending.json")));
+        Assert.Empty(plain.Notified);
+    }
+
+    [Fact]
+    public void On_request_a_rule_with_transcript_false_still_lets_it_go_and_says_so()
+    {
+        using var off = new ShareTests(Settings + Rule.Replace("transcript = true", "transcript = false"));
+        Assert.Equal(0, off.Hook());
+        Assert.Empty(off.ws.ToolRuns);   // the hook doesn't post it
+
+        var (code, output) = off.ShareTranscript("--yes");
+        Assert.Equal(0, code);
+        Assert.Single(off.ws.ToolRuns);
+        Assert.Contains("On request, with the [[share]] rule that names this meeting: The team asked for the record of the weekly sync.", output);
+        Assert.Contains("Note: that rule says transcript = false", output);
+        Assert.Single(Share.LoadState(off.ws.Config));
+    }
+
+    [Fact]
+    public void On_request_a_posted_transcript_is_recorded_in_its_summary()
+    {
+        Workspace.Write(SummaryPath, Finalised);
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(0, code);
+        Assert.Equal(["transcript 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+        Assert.Contains("Recorded in share_state and in meetings/weekly-sync/summaries/2026-11-12.md: shared: transcript 2026-11-12 09:30", output);
+    }
+
+    [Fact]
+    public void On_request_a_transcript_its_summary_says_was_posted_isnt_posted_again()
+    {
+        Workspace.Write(SummaryPath, Finalised.Replace("data-sensitivity: Nothing personal.\n",
+            "data-sensitivity: Nothing personal.\nshared: [transcript 2026-11-10 10:00]\n"));
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: meetings/weekly-sync/summaries/2026-11-12.md says so in its frontmatter (shared: transcript 2026-11-10 10:00).", output);
+        Assert.Empty(ws.ToolRuns);
+        Assert.Empty(ws.Meetings.Asked);
+        Assert.Empty(Share.LoadState(ws.Config));
+    }
+
+    [Theory]
+    [InlineData("one-to-one", "it's a 1:1")]
+    [InlineData("never-term", "a need-to-know term appears in it (never_terms[1])")]
+    [InlineData("no-chat", "the meeting's Teams chat couldn't be found")]
+    [InlineData("not-in-calendar", "\"Weekly sync\" on 12 Nov 2026 isn't in the calendar")]
+    [InlineData("personnel", "team/robin-hall/2026-11-12.md is under team/, which holds personnel records")]
+    public void On_request_each_hard_stop_holds_it_back_and_says_why(string stop, string reason)
+    {
+        using var plain = NoRule();
+        var transcript = Path.Combine(plain.Work, "meetings", "weekly-sync", "2026-11-12.md");
+        switch (stop)
+        {
+            case "one-to-one":
+                plain.Meetings.Answer = Meeting(Chat, "sam.jones@example.com");
+                break;
+            case "never-term":
+                Workspace.Write(transcript, TranscriptText + "**Sam Jones** 0:40\nAnd Project  Heron is next.\n");
+                break;
+            case "no-chat":
+                plain.Meetings.Answer = Meeting(chat: null);
+                break;
+            case "not-in-calendar":
+                plain.Meetings.Answer = null;
+                break;
+            default:
+                transcript = Path.Combine(plain.Work, "team", "robin-hall", "2026-11-12.md");
+                Workspace.Write(transcript, TranscriptText);
+                break;
+        }
+        var (code, output) = ShareTranscript(plain, transcript, "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Held back, not posted", output);
+        Assert.Contains($"  - {reason}\n", output);
+        Assert.DoesNotContain("heron", output, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(plain.ToolRuns);
+        Assert.Empty(Share.LoadState(plain.Config));
+        Assert.False(File.Exists(Path.Combine(plain.Dir, "pending.json")));
+        Assert.Empty(plain.Notified);
+    }
+
+    [Fact]
+    public void On_request_external_attendees_hold_it_back_unless_external()
+    {
+        using var plain = NoRule();
+        var transcript = Path.Combine(plain.Work, "meetings", "weekly-sync", "2026-11-12.md");
+        plain.Meetings.Answer = Meeting(Chat, "sam.jones@example.com", "guest@partner.example.org");
+        var (code, output) = ShareTranscript(plain, transcript, "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("1 attendee is external (--external allows them)", output);
+        Assert.Empty(plain.ToolRuns);
+
+        (code, output) = ShareTranscript(plain, transcript, "--yes", "--external");
+        Assert.Equal(0, code);
+        Assert.Equal(["--yes", "--external"], Assert.Single(plain.ToolRuns).Argv.TakeLast(2));
+        Assert.Contains("external attendees allowed (--external)", output);
+    }
+
+    [Fact]
+    public void On_request_a_rule_that_allows_external_attendees_is_followed()
+    {
+        using var open = new ShareTests(Settings + Rule.Replace("transcript = true", "transcript = true\nexternal = true"));
+        open.ws.Meetings.Answer = Meeting(Chat, "sam.jones@example.com", "guest@partner.example.org");
+        var (code, _) = open.ShareTranscript();
+        Assert.Equal(0, code);
+        Assert.Equal("--external", Assert.Single(open.ws.ToolRuns).Argv[^1]);
+    }
+
+    [Fact]
+    public void On_request_without_Files_ReadWrite_it_is_held_and_not_recorded()
+    {
+        ws.ToolExit = 3;
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("needs Files.ReadWrite", output);
+        Assert.Empty(Share.LoadState(ws.Config));
+        Assert.Empty(Held());
+    }
+
+    [Fact]
+    public void On_request_a_teams_post_failure_after_yes_may_have_gone_and_isnt_retried_or_recorded()
+    {
+        ws.ToolExit = 1;
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("teams-post exited 1: the post may have gone.", output);
+        Assert.Single(ws.ToolRuns);
+        Assert.Empty(Share.LoadState(ws.Config));
+        Assert.Empty(Held(Share.FailedType));
+        Assert.Empty(ws.Notified);
+    }
+
+    [Theory]
+    [InlineData("share", "transcript")]
+    [InlineData("share", "summary", "x.md", "--external")]
+    [InlineData("share", "transcript", "a.md", "b.md")]
+    public void On_request_bad_arguments_exit_2(params string[] args)
+    {
+        Assert.Equal(2, Cli.Run(["--config", ws.Config.Path, .. args], ws.Host()));
+        Assert.Empty(ws.ToolRuns);
+    }
+
+    [Fact]
+    public void On_request_teams_post_must_be_set()
+    {
+        using var bare = new Workspace();
+        var (code, _) = ShareTranscript(bare, bare.TranscriptPath);
+        Assert.Equal(2, code);
+        Assert.Empty(bare.Meetings.Asked);
+    }
+
     // ---------------------------------------------------------------- settings
 
     [Theory]

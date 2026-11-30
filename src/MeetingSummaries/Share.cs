@@ -22,7 +22,7 @@ public sealed record ShareRule(Regex? Series, Regex? Title, Regex? Organiser, bo
 }
 
 /// <summary>The settings for posting a meeting's transcript and summary to its chat (1.5.0). With no [[share]] rule
-/// nothing is ever posted, and nothing signs in.</summary>
+/// nothing is posted and nothing signs in, unless the owner asks for a transcript with `share transcript` (1.6.0).</summary>
 public sealed record ShareSettings
 {
     public static readonly ShareSettings None = new();
@@ -134,9 +134,10 @@ public sealed record SharedRecord(string Transcript, string Kind, string Chat, s
 
 /// <summary>Posting a meeting's transcript and summary to its Teams chat, through teams-post (1.5.0).
 ///
-/// - **Nothing is posted unless a [[share]] rule opts the meeting in**: transcript = true posts the transcript as soon as
-///   it's filed (the hook), with no one asked: the rule is the owner's yes. summary = true lets `share summary` post the
-///   finalised summary's attendee version, previewed first.
+/// - **Nothing is posted unless a [[share]] rule opts the meeting in, or the owner asks**: transcript = true posts the
+///   transcript as soon as it's filed (the hook), with no one asked: the rule is the owner's yes. summary = true lets
+///   `share summary` post the finalised summary's attendee version, previewed first. `share transcript` (1.6.0) posts
+///   one transcript on request, rule or not, previewed first.
 /// - **Hard stops hold a post back whatever a rule says**, and raise it (a "share/held" item): a 1:1; a file under
 ///   team/ or me/; a never_terms match; for a summary, a data-sensitivity line keeping it out of chats, broadcasts or
 ///   pre-reads, a draft, or unanswered owner items; external attendees (unless external = true); no chat found; and,
@@ -203,7 +204,7 @@ public static partial class Share
     /// <summary>Why a post must be held back, whatever the rule says (empty: it may go). text is what would be posted
     /// (the transcript, or the summary file); paths are the files involved, relative to the workspace.</summary>
     public static List<string> HardStops(Config config, ShareRule rule, IEnumerable<string> paths, string text, MeetingRef? meeting,
-        MeetingInfo? found, string? summary = null)
+        MeetingInfo? found, string? summary = null, string externalHint = "the rule doesn't say external = true")
     {
         var reasons = new List<string>();
         var sharing = config.Sharing;
@@ -242,7 +243,7 @@ public static partial class Share
                 {
                     var outside = found.People.Where(p => !sharing.OrgDomains.Contains(DomainOf(p.Email))).ToList();
                     if (outside.Count > 0)
-                        reasons.Add($"{outside.Count} attendee{(outside.Count == 1 ? " is" : "s are")} external (the rule doesn't say external = true)");
+                        reasons.Add($"{outside.Count} attendee{(outside.Count == 1 ? " is" : "s are")} external ({externalHint})");
                 }
             }
             if (found.ChatId is null)
@@ -470,7 +471,7 @@ public static partial class Share
             var candidates = rules.Where(r => r.Names(series, meeting?.Title)).ToList();
             if (candidates.Count == 0)
                 continue;
-            if (LoadState(config).Any(r => r.Kind == "transcript" && string.Equals(r.Transcript, rel, StringComparison.OrdinalIgnoreCase)))
+            if (StateRecord(config, rel) is not null)
             {
                 log($"{rel}: transcript already posted");
                 continue;
@@ -484,29 +485,15 @@ public static partial class Share
             var rule = found is null ? candidates[0] : candidates.FirstOrDefault(r => r.OrganisedBy(found.Organiser));
             if (rule is null)
                 continue;   // the organiser isn't the rule's
-            var title = found?.Subject ?? meeting?.Title ?? Paths.Stem(file);
-            var date = meeting?.Date ?? DateOnly.FromDateTime(host.Now());
-            var reasons = HardStops(config, rule, [rel], text, meeting, found);
-            var attach = file;
-            if (rule.File == "docx")
+            var check = CheckTranscript(config, file, rel, text, meeting, found, rule, host);
+            var title = check.Title;
+            if (check.Reasons.Count > 0)
             {
-                attach = Path.Combine(Paths.Parent(file), Paths.Stem(file) + ".docx");
-                if (!File.Exists(attach))
-                    reasons.Add("the rule says file = \"docx\", but there's no .docx beside the transcript");
-            }
-            if (reasons.Count > 0)
-            {
-                Raise(config, host, log, HeldType, rel, title, "transcript", reasons);
+                Raise(config, host, log, HeldType, rel, title, "transcript", check.Reasons);
                 continue;
             }
 
-            var message = MessageFile(config, file, "transcript");
-            Directory.CreateDirectory(Paths.Parent(message));
-            PyStr.WriteText(message, $"Transcript of {title}, {Day(date)}: speech-to-text, so names and terms may be wrong\n");
-            var name = SafeName($"{title} {date.ToString("yyyy-MM-dd", En)} transcript{Paths.Suffix(attach)}");
-            List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", found!.ChatId!, message, "--attach", attach, "--name", name, "--yes"];
-            if (rule.External)
-                argv.Add("--external");
+            var argv = TranscriptPost(config, file, check, yes: true);
             Completed done;
             try
             {
@@ -528,19 +515,62 @@ public static partial class Share
                 Raise(config, host, log, FailedType, rel, title, "transcript", [$"teams-post exited {done.ExitCode}: {Tail(done)}"]);
                 continue;
             }
-            Recorded(config, file, rel, "transcript", found.ChatId!, host.Now(), log);
+            Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log);
             log($"{rel}: transcript posted to the meeting's chat ({rule.Why})");
         }
     }
 
-    /// <summary>Records a post: in the state file, and in the summary's frontmatter if the summary exists.</summary>
-    private static void Recorded(Config config, string transcript, string rel, string kind, string chat, DateTime at, Action<string> log)
+    /// <summary>The state file's record of this transcript's post, or null if it has none.</summary>
+    private static SharedRecord? StateRecord(Config config, string rel) =>
+        LoadState(config).FirstOrDefault(r => r.Kind == "transcript" && string.Equals(r.Transcript, rel, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A transcript checked for posting: its meeting's title and date, the rule that applies, the meeting as the
+    /// calendar has it, the file to attach, and why it must be held back (empty: it may go).</summary>
+    private sealed record TranscriptCheck(string Title, DateOnly Date, ShareRule Rule, MeetingInfo? Found, string Attach, List<string> Reasons);
+
+    /// <summary>The hard stops for a transcript under a rule, and the file it attaches (a .docx beside it if the rule
+    /// says file = "docx"). Shared by the hook and `share transcript`.</summary>
+    private static TranscriptCheck CheckTranscript(Config config, string file, string rel, string text, MeetingRef? meeting,
+        MeetingInfo? found, ShareRule rule, SummariesHost host, string externalHint = "the rule doesn't say external = true")
+    {
+        var title = found?.Subject ?? meeting?.Title ?? Paths.Stem(file);
+        var date = meeting?.Date ?? DateOnly.FromDateTime(host.Now());
+        var reasons = HardStops(config, rule, [rel], text, meeting, found, externalHint: externalHint);
+        var attach = file;
+        if (rule.File == "docx")
+        {
+            attach = Path.Combine(Paths.Parent(file), Paths.Stem(file) + ".docx");
+            if (!File.Exists(attach))
+                reasons.Add("the rule says file = \"docx\", but there's no .docx beside the transcript");
+        }
+        return new TranscriptCheck(title, date, rule, found, attach, reasons);
+    }
+
+    /// <summary>Writes the transcript's one-line message to share_folder and returns teams-post's command line for the
+    /// post (the file attached; --yes sends it). Only for a check with no reasons.</summary>
+    private static List<string> TranscriptPost(Config config, string file, TranscriptCheck check, bool yes)
+    {
+        var message = MessageFile(config, file, "transcript");
+        Directory.CreateDirectory(Paths.Parent(message));
+        PyStr.WriteText(message, $"Transcript of {check.Title}, {Day(check.Date)}: speech-to-text, so names and terms may be wrong\n");
+        var name = SafeName($"{check.Title} {check.Date.ToString("yyyy-MM-dd", En)} transcript{Paths.Suffix(check.Attach)}");
+        List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", check.Found!.ChatId!, message, "--attach", check.Attach, "--name", name];
+        if (yes)
+            argv.Add("--yes");
+        if (check.Rule.External)
+            argv.Add("--external");
+        return argv;
+    }
+
+    /// <summary>Records a post: in the state file, and in the summary's frontmatter if the summary exists. Returns the
+    /// summary it was recorded in, or null if there's none yet (a draft written later carries it in).</summary>
+    private static string? Recorded(Config config, string transcript, string rel, string kind, string chat, DateTime at, Action<string> log)
     {
         var stamp = at.ToString("yyyy-MM-dd HH:mm", En);
         AddState(config, new SharedRecord(rel, kind, chat, stamp));
         var summary = Draft.SummaryPath(config, transcript);
         if (!File.Exists(summary))
-            return;
+            return null;
         var text = PyStr.ReadText(summary);
         var updated = WithShared(text, $"{kind} {stamp}");
         if (updated != text.Replace("\r\n", "\n"))
@@ -548,6 +578,141 @@ public static partial class Share
             PyStr.WriteText(summary, updated);
             log($"  recorded in {config.Relative(summary)}: shared: {kind} {stamp}");
         }
+        return summary;
+    }
+
+    // ---------------------------------------------------------------- the transcript, on request
+
+    /// <summary>share transcript: posts one transcript to its meeting's chat because the owner asked, whether or not a
+    /// [[share]] rule opts the meeting in. A rule that names the meeting gives its settings (file, external), and
+    /// transcript = false is no bar, since the command is the request; with none, the transcript is attached as filed
+    /// and external attendees hold it back. --external allows them. The same checks, message and record as the hook's;
+    /// a hold is said here, not raised. 0: previewed or posted; 1: held back, already posted, or (after --yes) a post
+    /// that may have gone; 2: settings or arguments; teams-post's own code otherwise.</summary>
+    public static int TranscriptOnRequest(Config config, string transcriptPath, bool yes, bool external, Action<string> log, SummariesHost host)
+    {
+        var output = host.Out;
+        var file = PyPath.Resolve(transcriptPath);
+        if (!File.Exists(file))
+        {
+            host.Err.WriteLine($"meeting-summaries: no transcript at {file}");
+            return 2;
+        }
+        string rel;
+        try
+        {
+            rel = config.Relative(file);
+        }
+        catch (ArgumentException)
+        {
+            host.Err.WriteLine($"meeting-summaries: {file} isn't in the workspace ({config.Workspace})");
+            return 2;
+        }
+        if ($"/{rel}".Contains($"/{config.Summaries}/", StringComparison.Ordinal) || PyStr.Lower(Paths.Suffix(file)) is not (".md" or ".txt"))
+        {
+            host.Err.WriteLine($"meeting-summaries: {rel} isn't a transcript (a .md or .txt outside {config.Summaries}/)");
+            return 2;
+        }
+        if (config.Sharing.TeamsPost.Count == 0)
+        {
+            host.Err.WriteLine($"{config.Path}: share transcript needs teams_post, the command that posts (teams-post.exe and its --config)");
+            return 2;
+        }
+
+        // Never twice: the state file, or a summary whose shared: line says so (a post made by hand is recorded only there).
+        if (StateRecord(config, rel) is { } record)
+        {
+            output.WriteLine($"Already posted: share_state records the transcript posted to its meeting's chat at {record.At}. Not posted again.");
+            return 1;
+        }
+        var summary = Draft.SummaryPath(config, file);
+        if (File.Exists(summary)
+            && SharedEntries(PyStr.ReadText(summary)).FirstOrDefault(e => e.Contains("transcript", StringComparison.OrdinalIgnoreCase)) is { } entry)
+        {
+            output.WriteLine($"Already posted: {config.Relative(summary)} says so in its frontmatter (shared: {entry}). Not posted again.");
+            return 1;
+        }
+
+        var text = PyStr.ReadText(file);
+        var meeting = Identify(text);
+        var series = SeriesOf(file);
+        var named = config.Sharing.Rules.Where(r => r.Names(series, meeting?.Title)).ToList();
+        void Said(string line)
+        {
+            log(line);
+            host.Err.WriteLine(line.Trim());
+        }
+        var found = meeting is null ? null : Lookup(Finder(config, host, Said), meeting, Said);
+        var matched = found is null ? named.FirstOrDefault() : named.FirstOrDefault(r => r.OrganisedBy(found.Organiser));
+        var rule = matched ?? new ShareRule(null, null, null, Transcript: true, Summary: false, KeyPoints: false, File: "markdown",
+            External: false, Why: "posted on request");
+        if (external)
+            rule = rule with { External = true };
+
+        var check = CheckTranscript(config, file, rel, text, meeting, found, rule, host,
+            matched is null ? "--external allows them" : "the rule doesn't say external = true; --external allows them");
+        if (check.Reasons.Count > 0)
+        {
+            output.WriteLine($"Held back, not posted ({rel}):");
+            foreach (var reason in check.Reasons)
+                output.WriteLine($"  - {reason}");
+            log($"{rel}: transcript on request held: {string.Join("; ", check.Reasons)}");
+            return 1;
+        }
+
+        output.WriteLine(matched is null
+            ? $"On request: no [[share]] rule names this meeting, so the transcript goes as filed{(external ? ", external attendees allowed (--external)" : "")}."
+            : $"On request, with the [[share]] rule that names this meeting: {matched.Why}");
+        if (matched is { Transcript: false })
+            output.WriteLine("Note: that rule says transcript = false, so the hook wouldn't post it; it goes because you asked.");
+        var argv = TranscriptPost(config, file, check, yes);
+        output.WriteLine($"The message is {MessageFile(config, file, "transcript")}; the file attached is {check.Attach}.");
+        output.WriteLine();
+        Completed done;
+        try
+        {
+            done = host.RunTool(argv, Paths.Parent(config.Path));
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            output.WriteLine($"teams-post couldn't be run, or didn't finish: {error.Message}");
+            if (yes)
+                output.WriteLine("If it started, the post may have gone: look in the meeting's chat before anything else. Not retried, and not recorded.");
+            log($"{rel}: transcript on request: teams-post failed: {error.Message}");
+            return 1;
+        }
+        output.Write(done.StandardOutput);
+        if (done.StandardError.Length > 0)
+            host.Err.Write(done.StandardError);
+        if (done.ExitCode == 3)
+        {
+            output.WriteLine("Held back, not posted: attaching it needs Files.ReadWrite, which the sign-in doesn't hold yet (teams-post sign-in --files). Nothing was uploaded or sent.");
+            log($"{rel}: transcript on request held: no Files.ReadWrite");
+            return 1;
+        }
+        if (done.ExitCode != 0)
+        {
+            if (yes)
+            {
+                output.WriteLine($"teams-post exited {done.ExitCode}: the post may have gone. Look in the meeting's chat before anything else; it isn't retried, and isn't recorded.");
+                log($"{rel}: transcript on request: teams-post exited {done.ExitCode}: {Tail(done)}");
+            }
+            return done.ExitCode;
+        }
+        if (!yes)
+        {
+            output.WriteLine("Previewed: nothing sent. With --yes it's posted and recorded.");
+            return 0;
+        }
+
+        var now = host.Now();
+        var stamp = now.ToString("yyyy-MM-dd HH:mm", En);
+        var recordedIn = Recorded(config, file, rel, "transcript", check.Found!.ChatId!, now, log);
+        output.WriteLine(recordedIn is null
+            ? $"Recorded in share_state (transcript {stamp}); the summary, when it's drafted, carries it in."
+            : $"Recorded in share_state and in {config.Relative(recordedIn)}: shared: transcript {stamp}");
+        log($"{rel}: transcript posted to the meeting's chat on request ({rule.Why})");
+        return 0;
     }
 
     // ---------------------------------------------------------------- the summary, from the skill

@@ -176,7 +176,8 @@ other, through [teams-post](https://github.com/gareth-jones-zen/teams-post) (0.5
 | **What** | The transcript file, attached, with one line: "Transcript of *meeting*, *date*: speech-to-text, so names and terms may be wrong" | The attendee version: Purpose, Decisions, Actions and Open questions (Key points only if the rule says), copied from the summary, never rewritten; then "Summary of *meeting*, *date*, by *share_name*'s assistant, checked by *share_name*." |
 | **Who says yes** | The rule: it posts without asking | You, each time: a preview, then `--yes` |
 
-**Nothing is posted unless a rule opts the meeting in.** With no `[[share]]` rule nothing happens, and nothing signs in.
+**Nothing is posted unless a rule opts the meeting in, or you ask** (`share transcript`, below). With no `[[share]]`
+rule and no ask, nothing happens, and nothing signs in.
 
 ```toml
 teams_post = ['%LOCALAPPDATA%/Programs/teams-post/teams-post.exe', '--config', 'teams-post.toml']   # run from this file's folder
@@ -224,7 +225,7 @@ Whatever a rule says, a post is held back when:
 - **the meeting isn't in the calendar**, or **its chat can't be found**;
 - for the transcript: **teams-post can't attach it** because the sign-in doesn't hold Files.ReadWrite (its exit 3).
 
-A held transcript is raised as a **`share/held`** item in `[review]`'s queue (`path`, `title`, `kind`, `reasons`); with
+A transcript the hook holds is raised as a **`share/held`** item in `[review]`'s queue (`path`, `title`, `kind`, `reasons`); with
 no queue, a notification. A never_terms match is named by its index, never by the term. If teams-post fails for any
 other reason, it's a **`share/failed`** item and a notification. A held summary is said there and then.
 
@@ -245,6 +246,43 @@ meeting-summaries share summary meetings/weekly-sync/summaries/2026-11-12.md --y
 Exit codes: 0 previewed, posted, or not opted in (it says "Not opted in"); 1 held back, already posted, or teams-post
 refused; 2 settings or arguments; otherwise teams-post's own. teams-post runs from this settings file's folder with its
 input closed, so it never opens a browser to sign in.
+
+### A transcript on request: `share transcript` (1.6.0)
+
+`share transcript <transcript>` posts one transcript to its meeting's chat because you ask, whether or not a rule opts
+the meeting in, and however long ago it was filed. **The command is the yes**, so:
+
+- **a rule that names the meeting gives its settings** (`file`, `external`); one with `transcript = false` doesn't stop
+  it, and the preview says so;
+- **with no rule**, the transcript goes as filed (`file = "markdown"`) and external attendees hold it back;
+  **`--external`** allows them (and shares the file with them).
+
+Everything else is the hook's: the meeting and its chat found the same way, **the same hard stops** (team/ or me/, a
+1:1, never_terms, external attendees, not in the calendar, no chat, no Files.ReadWrite), the same one-line message and
+attachment name, the same record. **It's never posted twice:** it refuses if `share_state` records the transcript
+posted, or if its summary's `shared:` line has a transcript entry (which is how a post made by hand can be recorded),
+and says which. It needs `teams_post`, even with no rule.
+
+```
+meeting-summaries share transcript meetings/ad-hoc/2026-11-27.md          # checks, then teams-post's preview
+meeting-summaries share transcript meetings/ad-hoc/2026-11-27.md --yes    # posts it, and records it
+```
+
+```
+On request: no [[share]] rule names this meeting, so the transcript goes as filed.
+The message is <share_folder>/ad-hoc-2026-11-27-transcript.md; the file attached is <workspace>/meetings/ad-hoc/2026-11-27.md.
+
+<teams-post's preview: the chat, its members, who the file is shared with, the message>
+Previewed: nothing sent. With --yes it's posted and recorded.
+```
+
+With `--yes`, teams-post's report is followed by `Recorded in share_state and in <summary>: shared: transcript <time>`
+(or, with no summary yet, that the draft will carry it in). **A hold is said there and then** (`Held back, not
+posted`, a line per reason), with nothing raised in the queue and no notification. **If teams-post fails after
+`--yes`, the post may have gone**: it says so, and nothing is retried or recorded, so look in the chat first.
+
+Exit codes: 0 previewed or posted; 1 held back, already posted, or teams-post refused or failed (after `--yes`, the
+post may have gone); 2 settings or arguments; otherwise teams-post's own.
 
 ## The queue
 
