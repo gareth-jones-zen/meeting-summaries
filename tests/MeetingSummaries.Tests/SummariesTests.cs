@@ -414,10 +414,13 @@ public sealed class HeaderTests : IDisposable
 
     public void Dispose() => ws.Dispose();
 
+    // The texts have Unix line ends whatever the checkout (CI's Windows checkout has CRLF).
+    private static string Unix(string text) => text.Replace("\r\n", "\n");
+
     [Fact]
     public void A_header_line_that_doesnt_read_is_quoted_before_the_draft_is_written()
     {
-        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("title: Catch-up\n", "title: Catch-up\ndata-sensitivity: Commercial: keep it out of chats\n"));
+        ws.Claude = new FakeClaude(Unix(Workspace.DraftReply).Replace("title: Catch-up\n", "title: Catch-up\ndata-sensitivity: Commercial: keep it out of chats\n"));
         Assert.Equal("written", ws.Draft());
         var text = Workspace.Read(ws.SummaryPath);
         Assert.Contains("data-sensitivity: 'Commercial: keep it out of chats'\n", text);
@@ -428,7 +431,7 @@ public sealed class HeaderTests : IDisposable
     [Fact]
     public void A_header_that_cant_be_repaired_is_put_to_the_reviewer()
     {
-        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("title: Catch-up\n", "title: Catch-up\nnested:\n  key: value\n"));
+        ws.Claude = new FakeClaude(Unix(Workspace.DraftReply).Replace("title: Catch-up\n", "title: Catch-up\nnested:\n  key: value\n"));
         Assert.Equal("written", ws.Draft());
         var text = Workspace.Read(ws.SummaryPath);
         var review = text[text.IndexOf("## For review", StringComparison.Ordinal)..text.IndexOf("## Purpose", StringComparison.Ordinal)];
