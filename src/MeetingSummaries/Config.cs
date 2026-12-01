@@ -60,6 +60,7 @@ public sealed class Config
         "after_draft", "review", "dictation", "timeout_minutes", "hook_drafts", "raise_transcripts", "raise",
         "share", "never_terms", "share_name", "org_domains", "teams_post", "share_state", "share_folder",
         "login_hint", "tenant", "msal_cache", "graph_scopes",
+        "share_style", "shareable_folder", "shareable_message", "pdf",
     ];
 
     public const string Template = """
@@ -77,6 +78,10 @@ public sealed class Config
     public string Owner { get; init; } = "You";
     public string? TemplateFile { get; init; }
     public string Style { get; init; } = "";
+
+    /// <summary>share_style (1.7.0): the owner's rules for a shareable version (what goes in, what stays out, voice),
+    /// with their Learnings; read when a shareable version is drafted. Null: the tool's own rules only.</summary>
+    public string? ShareStyle { get; init; }
     public IReadOnlyList<string> Context { get; init; } = [];
     public string? Ledger { get; init; }
     public IReadOnlyList<string> Include { get; init; } = ["**"];
@@ -214,7 +219,15 @@ public sealed class Config
         }
         var owner = Text("owner", "You");
         var sharing = ShareSettings.Read(raw, full, value => PathValue(value, folder, env), env, owner,
-            System.IO.Path.Combine(env("LOCALAPPDATA") ?? PyPath.Home(env), "meeting-summaries"));
+            System.IO.Path.Combine(env("LOCALAPPDATA") ?? PyPath.Home(env), "meeting-summaries"), value => PathValue(value, workspace, env));
+        // 1.7.0: the owner's rules for a shareable version (relative to this file, like style).
+        string? shareStyle = null;
+        if (Truthy("share_style"))
+        {
+            shareStyle = PathValue(Text("share_style", ""), folder, env);
+            if (!File.Exists(shareStyle))
+                throw new ConfigError($"share_style in {full} names a file that isn't there: {shareStyle}");
+        }
         if ((raise.Count > 0 || Truthy("raise_transcripts")) && review is null)
             throw new ConfigError($"{full}: raise and raise_transcripts need [review], the queue they raise items in");
         var config = new Config
@@ -230,6 +243,7 @@ public sealed class Config
             Sharing = sharing,
             TemplateFile = Truthy("template") ? PathValue(Text("template", ""), workspace, env) : null,
             Style = style,
+            ShareStyle = shareStyle,
             Context = List("context", []),
             Ledger = Truthy("ledger") ? PathValue(Text("ledger", ""), workspace, env) : null,
             Include = List("include", ["**"]),

@@ -168,6 +168,29 @@ public static partial class Draft
         return lines.Count(c => c == '\n');
     }
 
+    /// <summary>The draft with its header repaired (background-tools-lib's Frontmatter): each line that doesn't read
+    /// quoted, as (the text, the keys quoted, the problems left as "line N: what").</summary>
+    public static (string Text, List<string> Quoted, List<string> Left) RepairHeader(string text)
+    {
+        var repair = BackgroundTools.Frontmatter.Frontmatter.Repair(text);
+        return (repair.Text,
+            repair.Fixed.Select(p => p.Key ?? $"line {p.Line}").ToList(),
+            repair.Left.Select(p => $"line {p.Line}: {p.What}").ToList());
+    }
+
+    /// <summary>The draft with a [Noted] bullet at the end of "For review" (made before Purpose if there's none).</summary>
+    public static string WithNoted(string text, string bullet)
+    {
+        var heading = ReviewHeading().Match(text);
+        if (!heading.Success)
+            return ReplaceFirst(text, "\n## Purpose", $"\n## For review\n\n{bullet}\n## Purpose");
+        var end = heading.Index + heading.Length;
+        var next = text.IndexOf("\n## ", end, StringComparison.Ordinal);
+        if (next < 0)
+            return text.TrimEnd('\n') + "\n" + bullet;
+        return text[..next].TrimEnd('\n') + "\n" + bullet + text[next..];
+    }
+
     private static string ReplaceFirst(string text, string old, string replacement)
     {
         var at = text.IndexOf(old, StringComparison.Ordinal);
@@ -243,8 +266,16 @@ public static partial class Draft
         var start = text.IndexOf("---", StringComparison.Ordinal);
         if (start < 0 || !text.Contains("# [DRAFT]", StringComparison.Ordinal))
             throw new ClaudeRunException("the reply wasn't a draft summary: " + PyStr.Head(text, 200));
-        text = WithQuoteCheck(PyStr.RStrip(text[start..]) + "\n", every);
+        // 1.7.0: a header line Claude wrote that YAML can't read (a ': ' in a value) is quoted before it's written;
+        // what can't be fixed is put to the reviewer.
+        var (repairedText, quoted, left) = RepairHeader(PyStr.RStrip(text[start..]) + "\n");
+        if (quoted.Count > 0)
+            log($"{rel[0]}: frontmatter line(s) quoted: {string.Join(", ", quoted)}");
+        text = WithQuoteCheck(repairedText, every);
         (text, var dictated) = WithDictation(text, every, config);
+        if (left.Count > 0)
+            text = WithNoted(text, "- **[Noted]** The frontmatter doesn't read as YAML and wasn't repaired: "
+                                   + string.Join("; ", left) + ". Fix it by hand.\n");
         if (output is null)
             text = Share.CarryInto(config, text, rel);   // a transcript already posted to the meeting's chat (1.5.0)
         Directory.CreateDirectory(Paths.Parent(target));

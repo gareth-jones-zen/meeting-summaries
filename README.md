@@ -191,7 +191,7 @@ graph_scopes = ["Calendars.Read", "Chat.Read"]   # what the calendar is read wit
 [[share]]
 series = '^weekly-sync$'              # the folder the transcript is filed in; or title = '...' (the meeting's title); or both
 organiser = 'alex'                    # optional: the organiser's name or email must match too
-transcript = true                     # post the transcript when the hook is given it
+transcript = true                     # post the transcript when the hook is given it (1.7.0: "off", "ask" or "auto", below)
 summary = true                        # `share summary` may post the summary
 key_points = false                    # the attendee version includes Key points (default false)
 file = "markdown"                     # the transcript as filed; or "docx", a .docx of the same name beside it
@@ -225,7 +225,7 @@ Whatever a rule says, a post is held back when:
 - **the meeting isn't in the calendar**, or **its chat can't be found**;
 - for the transcript: **teams-post can't attach it** because the sign-in doesn't hold Files.ReadWrite (its exit 3).
 
-A transcript the hook holds is raised as a **`share/held`** item in `[review]`'s queue (`path`, `title`, `kind`, `reasons`); with
+A transcript the hook holds is raised as a **`share/ask`** item with its reasons (1.7.0; **`share/held`** before it) in `[review]`'s queue (`path`, `title`, `kind`, `reasons`); with
 no queue, a notification. A never_terms match is named by its index, never by the term. If teams-post fails for any
 other reason, it's a **`share/failed`** item and a notification. A held summary is said there and then.
 
@@ -288,6 +288,139 @@ posted`, a line per reason), with nothing raised in the queue and no notificatio
 
 Exit codes: 0 previewed or posted; 1 held back, already posted, or teams-post refused or failed (after `--yes`, the
 post may have gone); 2 settings or arguments; otherwise teams-post's own.
+
+## Off, ask or auto; the 15-minute check; shareable versions (1.7.0)
+
+Each kind of post a `[[share]]` rule makes is now set to one of three modes:
+
+| | `"off"` (the default) | `"ask"` | `"auto"` |
+|---|---|---|---|
+| **`transcript`** | never by itself | the hook raises a `share/ask` item with the preview; posted on your OK | posted as it's filed (as 1.5.0) |
+| **`summary`** (the attendee version) | never | raised as a `share/ask` item with the preview once the summary is finalised | posted once it's finalised |
+| **`shareable`** (rewritten for people who weren't there) | never | drafted once the summary is finalised, raised as a `share/shareable-draft` item for review | drafted, then posted if the checks pass |
+
+**Settings from before 1.7.0 read as they did:** `transcript = true` is `"auto"`, `summary = true` is `"ask"`, `false`
+is `"off"`. Nothing changes until you change a value.
+
+```toml
+pdf = ['%LOCALAPPDATA%/Programs/doc-filer/doc-filer.exe', 'pdf']   # markdown to PDF, for the shareable version's PDF
+share_style = "share-style.md"         # your rules for what a shareable version keeps and leaves out (beside this file)
+shareable_folder = "comms/shares"      # where shareable versions go, mirroring each summary's path and name (the default)
+shareable_message = "Hi all, a summary of {title} ({day}), with a TL;DR at the top; PDF and Markdown attached."   # the default
+
+[[share]]
+series = '^weekly-sync$'
+transcript = "auto"
+summary = "ask"
+shareable = "ask"
+shareable_to = ["meeting", "leadership"]   # "meeting" = its own chat; other names = teams-post targets; [] = make it, post it nowhere
+shareable_copy_to = "%SOMEWHERE%/meetings" # optional: also copied here (a folder another store reads), on the same OK
+shareable_message = "..."                  # optional: this rule's own message
+since = 2026-12-01                         # optional: only meetings on or after this date are picked up
+why = "..."
+```
+
+**One version per chat.** Where a rule sends the shareable version to the meeting's own chat, the attendee version
+doesn't go there too, whatever the modes: `share summary` says so, and the check doesn't raise it.
+
+### The 15-minute check: `check-shares`
+
+`meeting-summaries check-shares` looks at every summary (files in a `summaries` folder; not under `team/`, `me/`, a
+hidden folder or `shareable_folder`; OneDrive's online-only files left alone, so it never starts a download) that is
+**finalised** (no `status: draft`, no `[DRAFT]`, no owner questions), **of a meeting on or after the rule's `since`**,
+with nothing recorded for that kind, however it was finalised (a session, by hand). For each:
+
+- **the attendee version:** `"ask"` raises a `share/ask` item with `preview`, `message` (the file it will post: edit it
+  there and the post goes as you left it) and `command`; `"auto"` posts it and records it;
+- **the shareable version:** its draft is queued as a job on the seat's queue (`shareable <summary> --raise`), so the
+  usage limit only delays it; the item comes when it's drafted.
+
+**`since`:** a rule's own, or, without one, the day the check first saw that kind switched on (kept in the check's
+state), so switching a rule on doesn't raise every past meeting. The meeting's date is the recording's, else the
+summary's `date:`, else the date its file name starts with.
+
+**A hard stop on an `"auto"` post** (any of the ones below) **becomes a `share/ask` item with the reasons**, never a
+silent skip; the transcript the hook holds back is raised the same way (it was `share/held` before 1.7.0). If the
+calendar can't be read, the summary is tried again on the next pass. Each summary and kind is dealt with once (the
+state file, `share_state` with `-checks` added, records what was done).
+
+It runs from a task of its own, every 15 minutes, at logon and two minutes after an unlock:
+
+```
+meeting-summaries check-shares autostart on     # task "meeting-summaries check-shares" (off, status)
+```
+
+With no rule set to `"ask"` or `"auto"` for a summary kind, it reads nothing and signs in to nothing.
+
+### Drafting the shareable version: `shareable`
+
+```
+meeting-summaries shareable meetings/ad-hoc/summaries/2026-11-30-MCP.md            # now, on request
+meeting-summaries shareable meetings/ad-hoc/summaries/2026-11-30-MCP.md --raise    # what the check queues
+```
+
+- **From the finalised summary** (refused while it's a draft or has owner questions, or under `team/` or `me/`), with
+  `share_style`, `context` and the ledger's Settled answers; the transcript only to check quotes. Claude only reads, as
+  for a summary.
+- **Written to `shareable_folder` + the summary's path**: `# [DRAFT] <title>`, an italic line (the date, who was there
+  with their roles), `## TL;DR` (about 100 words), `## Key points` (6 to 8 one-line bullets, the last "Next"), then
+  `## In more detail` ("Where we landed", "Next steps", "Open questions"). No frontmatter, owner questions or transcript
+  notes. **Never overwritten**: move it aside to draft again.
+- **What it left out and why** (with the rule applied), the quote check and any `never_terms` match go in the output
+  and the item (`left_out`, `check`, `to`, `copy_to`, `command`), **never in the file**.
+- **On `"auto"`**, a draft whose quotes all match and with no need-to-know term has `[DRAFT]` taken off and is posted;
+  otherwise it's raised with the reasons.
+
+### Posting it: `share shareable`
+
+```
+meeting-summaries share shareable <file>...                     # checks, makes the PDF, teams-post's preview per chat
+meeting-summaries share shareable <file>... --yes               # posts, copies and records
+    --to NAME          a chat instead of the rule's: "meeting", a teams-post target, or a chat id; again for more
+    --message FILE     the message, instead of shareable_message
+    --copy-to DIR      copy it there too, instead of shareable_copy_to
+    --external         allow a meeting with external attendees (as share transcript's)
+```
+
+- **Needs** [teams-post](https://github.com/gareth-jones-zen/teams-post) **0.6.0 or later** (several files a post) and doc-filer's `pdf` (the `pdf` setting).
+- **Refused while `[DRAFT]` is in it**: take it off when you approve it.
+- **The PDF** is made beside it with `pdf` (`<pdf command> <file> --output <file>.pdf`). If it can't be made, nothing is
+  posted: the pair goes together or not at all.
+- **One teams-post call per chat**: the message, then the PDF and the Markdown attached as `<Title> - summary.pdf` and
+  `<Title> - summary.md`. A target's chat comes from teams-post's own settings (`[target.<name>] chat`, from the
+  `--config` in `teams_post`). **A chat that can't be found is held with the reason; the others go.** A teams-post
+  failure after `--yes` may have gone: it's said, and not retried or recorded.
+- **Several summaries in one post** (up to five: ten files): `share shareable a.md b.md --to leadership`, one message
+  naming them all. "meeting" needs one file a post.
+- **Hard stops**: a 1:1, `team/` or `me/`, a `never_terms` match in it or its summary, external attendees (unless the
+  rule or `--external` allows them), the summary not finalised, the meeting not in the calendar. **The summary's
+  `data-sensitivity:` line doesn't stop it**: it was written to be shared, and reviewed (or earned `"auto"`).
+- **Recorded per chat and copy**, in `share_state` and the summary's `shared:` line:
+  `shared: [transcript 2026-12-01 10:02, shareable meeting 2026-12-01 14:34, shareable leadership 2026-12-01 14:34, shareable copy 2026-12-01 14:34]`.
+  **Never twice to the same chat**: a rerun posts only the missing ones.
+- With `shareable_to = []` and no copy, it says the version is kept and posted nowhere.
+
+### Is it ready for "auto"? `share-stats`
+
+Each post records whether you changed what was made before it went: for a shareable version, the file at drafting
+against the file posted (the `[DRAFT]` marker doesn't count); for an attendee version or a transcript, whether you
+edited the message the preview wrote. `share-stats` gives, per series and kind, the run of posts made without an edit
+(newest first), with the last edit; posts that went by themselves and posts from before 1.7.0 aren't counted.
+
+```
+meeting-summaries share-stats [--json]
+Posted without an edit, in a row (newest first), by series and kind: the evidence for "auto".
+  weekly-sync  summary      4 in a row  (6 posts; last edit 2026-11-19 16:05)
+```
+
+**No rule moves to `"auto"` by itself**: that's your change, with the count as the evidence.
+
+### The draft's header
+
+A summary draft's frontmatter is repaired before it's written ([background-tools-lib](https://github.com/gareth-jones-zen/background-tools-lib)'s
+`Frontmatter`): a line YAML can't read (a `: ` in a value, say) is quoted and the log says which; anything it can't fix
+is put to the reviewer as a `[Noted]` bullet. The `shared:` line is written the same way, so an entry with a comma or
+a colon in it is quoted.
 
 ## The queue
 

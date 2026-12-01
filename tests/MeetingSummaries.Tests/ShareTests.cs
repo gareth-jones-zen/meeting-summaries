@@ -129,7 +129,7 @@ public sealed class ShareTests : IDisposable
         return (code, output.ToString());
     }
 
-    private List<JsonNode> Held(string type = Share.HeldType)
+    private List<JsonNode> Held(string type = Share.AskType)
     {
         var path = Path.Combine(ws.Dir, "pending.json");
         return File.Exists(path)
@@ -455,7 +455,7 @@ public sealed class ShareTests : IDisposable
         Assert.Equal(0, code);
         Assert.Single(off.ws.ToolRuns);
         Assert.Contains("On request, with the [[share]] rule that names this meeting: The team asked for the record of the weekly sync.", output);
-        Assert.Contains("Note: that rule says transcript = false", output);
+        Assert.Contains("Note: that rule says transcript = \"off\"", output);
         Assert.Single(Share.LoadState(off.ws.Config));
     }
 

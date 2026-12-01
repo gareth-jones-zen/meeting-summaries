@@ -6,13 +6,59 @@ using System.Text.RegularExpressions;
 using PyCompat;
 using Tomlyn.Model;
 using WinBackground;
+using FM = BackgroundTools.Frontmatter.Frontmatter;
 
 namespace MeetingSummaries;
 
-/// <summary>A [[share]] rule: which meetings' transcript and summary are posted to the meeting's Teams chat.</summary>
-public sealed record ShareRule(Regex? Series, Regex? Title, Regex? Organiser, bool Transcript, bool Summary, bool KeyPoints,
+/// <summary>How a kind of post goes (1.7.0): never; made (or filed) by itself, then posted on the owner's OK; or posted
+/// by itself.</summary>
+public enum ShareMode
+{
+    Off,
+    Ask,
+    Auto,
+}
+
+/// <summary>A [[share]] rule: which meetings' transcript, attendee version and shareable version are posted, and how.
+/// 1.7.0: each kind is "off", "ask" or "auto" (transcript = true reads as "auto", summary = true as "ask", false as
+/// "off").</summary>
+public sealed record ShareRule(Regex? Series, Regex? Title, Regex? Organiser, ShareMode Transcript, ShareMode Summary, bool KeyPoints,
     string File, bool External, string Why)
 {
+    /// <summary>The rewritten version for people who weren't there.</summary>
+    public ShareMode Shareable { get; init; } = ShareMode.Off;
+
+    /// <summary>Where the shareable version is posted: "meeting" (its own chat), teams-post targets by name, or chat ids.
+    /// Empty: made and kept, posted nowhere.</summary>
+    public IReadOnlyList<string> ShareableTo { get; init; } = [Share.MeetingChat];
+
+    /// <summary>A folder the shareable version (and its PDF) is also copied to, or null.</summary>
+    public string? ShareableCopyTo { get; init; }
+
+    /// <summary>The message posted with the shareable version ({title}, {day}), or null for the settings' default.</summary>
+    public string? ShareableMessage { get; init; }
+
+    /// <summary>The rule's since, if it gives one: only summaries of meetings on or after it are picked up by
+    /// check-shares. Without it, the date check-shares first saw the kind switched on (kept in its state).</summary>
+    public DateOnly? Since { get; init; }
+
+    /// <summary>Which meetings the rule names, as text: the key its since is kept under.</summary>
+    public string Key => $"series={Series}|title={Title}|organiser={Organiser}";
+
+    /// <summary>The rule's mode for a kind: "transcript", "summary" or "shareable".</summary>
+    public ShareMode Mode(string kind) => kind switch
+    {
+        "transcript" => Transcript,
+        "summary" => Summary,
+        "shareable" => Shareable,
+        _ => ShareMode.Off,
+    };
+
+    /// <summary>One version per chat: where the shareable version goes to the meeting's own chat, the attendee version
+    /// doesn't go there too, whatever the modes.</summary>
+    public bool ShareableReplacesSummary =>
+        Shareable != ShareMode.Off && ShareableTo.Any(t => string.Equals(t, Share.MeetingChat, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Whether the rule names this meeting, before the calendar is read (the organiser is checked after).</summary>
     public bool Names(string series, string? title) =>
         (Series is null || Series.IsMatch(series)) && (Title is null || (title is not null && Title.IsMatch(title)));
@@ -53,11 +99,30 @@ public sealed record ShareSettings
     public string? MsalCache { get; init; }
     public IReadOnlyList<string> GraphScopes { get; init; } = ["Calendars.Read", "Chat.Read"];
 
-    public static readonly string[] RuleKeys = ["series", "title", "organiser", "transcript", "summary", "key_points", "file", "external", "why"];
+    /// <summary>shareable_folder (1.7.0): where shareable versions are written, mirroring each summary's path and name
+    /// (default comms/shares in the workspace).</summary>
+    public string ShareableFolder { get; init; } = "";
+
+    /// <summary>shareable_message: the message posted with a shareable version, unless its rule has its own.</summary>
+    public string ShareableMessage { get; init; } = Shareable.DefaultMessage;
+
+    /// <summary>pdf: the command that makes a PDF of a markdown file (doc-filer's pdf), run from the settings file's
+    /// folder with the file, --output and the PDF's path added.</summary>
+    public IReadOnlyList<string> Pdf { get; init; } = [];
+
+    /// <summary>What check-shares has dealt with, each rule's since, and drafts' and previews' fingerprints (beside
+    /// share_state).</summary>
+    public string ChecksFile { get; init; } = "";
+
+    public static readonly string[] RuleKeys =
+    [
+        "series", "title", "organiser", "transcript", "summary", "key_points", "file", "external", "why",
+        "shareable", "shareable_to", "shareable_copy_to", "shareable_message", "since",
+    ];
 
     /// <summary>Read the sharing settings out of the raw settings. Throws ConfigError.</summary>
     internal static ShareSettings Read(TomlTable raw, string full, Func<string, string> path, Func<string, string?> env, string owner,
-        string localFolder)
+        string localFolder, Func<string, string> workspacePath)
     {
         string? Text(string key) => raw.TryGetValue(key, out var v) ? v as string ?? throw new ConfigError($"{full}: {key} should be text") : null;
         List<string> Strings(string key) => raw.TryGetValue(key, out var v)
@@ -90,6 +155,16 @@ public sealed record ShareSettings
                 string? RuleText(string key) => rule.TryGetValue(key, out var v) ? v as string ?? throw new ConfigError($"{full}: [[share]] {n}: {key} should be text") : null;
                 bool Flag(string key, bool fallback) => !rule.TryGetValue(key, out var v) ? fallback
                     : v is bool b ? b : throw new ConfigError($"{full}: [[share]] {n}: {key} should be true or false");
+                // "off", "ask" or "auto" (1.7.0); true and false as before it: transcript = true posted by itself
+                // ("auto"), summary = true on the owner's OK ("ask").
+                ShareMode Mode(string key, ShareMode whenTrue) => !rule.TryGetValue(key, out var v) ? ShareMode.Off : v switch
+                {
+                    bool b => b ? whenTrue : ShareMode.Off,
+                    string text when text.Trim().Equals("off", StringComparison.OrdinalIgnoreCase) => ShareMode.Off,
+                    string text when text.Trim().Equals("ask", StringComparison.OrdinalIgnoreCase) => ShareMode.Ask,
+                    string text when text.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase) => ShareMode.Auto,
+                    _ => throw new ConfigError($"{full}: [[share]] {n}: {key} should be \"off\", \"ask\" or \"auto\""),
+                };
                 var series = RuleText("series");
                 var title = RuleText("title");
                 if (string.IsNullOrEmpty(series) && string.IsNullOrEmpty(title))
@@ -101,11 +176,33 @@ public sealed record ShareSettings
                 if (file is not ("markdown" or "docx"))
                     throw new ConfigError($"{full}: [[share]] {n}: file should be \"markdown\" or \"docx\", not \"{file}\"");
                 var organiser = RuleText("organiser");
+                List<string> to = [Share.MeetingChat];
+                if (rule.TryGetValue("shareable_to", out var st))
+                    to = st is TomlArray list && list.All(x => x is string { Length: > 0 })
+                        ? list.Cast<string>().Select(x => x.Trim()).ToList()
+                        : throw new ConfigError($"{full}: [[share]] {n}: shareable_to should be a list of names (\"meeting\", teams-post targets), or [] for nowhere");
+                DateOnly? since = null;
+                if (rule.TryGetValue("since", out var sv))
+                    since = sv switch
+                    {
+                        Tomlyn.TomlDateTime d => DateOnly.FromDateTime(d.DateTime.DateTime),
+                        DateTime d => DateOnly.FromDateTime(d),
+                        DateOnly d => d,
+                        string text when DateOnly.TryParseExact(text.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) => day,
+                        _ => throw new ConfigError($"{full}: [[share]] {n}: since should be a date (2026-12-01)"),
+                    };
                 rules.Add(new ShareRule(
                     string.IsNullOrEmpty(series) ? null : Pattern($"[[share]] {n} series", series),
                     string.IsNullOrEmpty(title) ? null : Pattern($"[[share]] {n} title", title),
                     string.IsNullOrEmpty(organiser) ? null : Pattern($"[[share]] {n} organiser", organiser),
-                    Flag("transcript", false), Flag("summary", false), Flag("key_points", false), file, Flag("external", false), why));
+                    Mode("transcript", ShareMode.Auto), Mode("summary", ShareMode.Ask), Flag("key_points", false), file, Flag("external", false), why)
+                {
+                    Shareable = Mode("shareable", ShareMode.Ask),
+                    ShareableTo = to,
+                    ShareableCopyTo = RuleText("shareable_copy_to") is { Length: > 0 } copy ? path(copy) : null,
+                    ShareableMessage = RuleText("shareable_message"),
+                    Since = since,
+                });
             }
         }
         var terms = Strings("never_terms").Select((t, i) => Pattern($"never_terms[{i}]", t)).ToList();
@@ -125,29 +222,53 @@ public sealed record ShareSettings
             Tenant = Text("tenant") ?? "organizations",
             MsalCache = Text("msal_cache") is { Length: > 0 } cache ? path(cache) : null,
             GraphScopes = raw.ContainsKey("graph_scopes") ? Strings("graph_scopes") : ["Calendars.Read", "Chat.Read"],
+            ShareableFolder = workspacePath(Text("shareable_folder") is { Length: > 0 } shares ? shares : "comms/shares"),
+            ShareableMessage = Text("shareable_message") is { Length: > 0 } message ? message : Shareable.DefaultMessage,
+            Pdf = Strings("pdf").Select(a => PyPath.ExpandVars(a, env)).ToList(),
+            ChecksFile = Text("share_state") is { Length: > 0 } stateName
+                ? Path.Combine(Paths.Parent(path(stateName)), Paths.Stem(path(stateName)) + "-checks.json")
+                : Path.Combine(localFolder, "share-checks.json"),
         };
     }
 }
 
-/// <summary>One post made: which transcript (relative to the workspace), what ("transcript" or "summary"), where and when.</summary>
-public sealed record SharedRecord(string Transcript, string Kind, string Chat, string At);
+/// <summary>One post made: which transcript (relative to the workspace), what ("transcript", "summary" or "shareable"),
+/// where and when. 1.7.0 adds where by name ("meeting", a target, "copy"), whether the owner edited what was made
+/// before it went (null: not known, as before 1.7.0), and how it went ("auto", "ask" or "request").</summary>
+public sealed record SharedRecord(string Transcript, string Kind, string Chat, string At)
+{
+    public string? To { get; init; }
+    public bool? Edited { get; init; }
+    public string? By { get; init; }
+}
 
 /// <summary>Posting a meeting's transcript and summary to its Teams chat, through teams-post (1.5.0).
 ///
-/// - **Nothing is posted unless a [[share]] rule opts the meeting in, or the owner asks**: transcript = true posts the
-///   transcript as soon as it's filed (the hook), with no one asked: the rule is the owner's yes. summary = true lets
-///   `share summary` post the finalised summary's attendee version, previewed first. `share transcript` (1.6.0) posts
-///   one transcript on request, rule or not, previewed first.
-/// - **Hard stops hold a post back whatever a rule says**, and raise it (a "share/held" item): a 1:1; a file under
-///   team/ or me/; a never_terms match; for a summary, a data-sensitivity line keeping it out of chats, broadcasts or
-///   pre-reads, a draft, or unanswered owner items; external attendees (unless external = true); no chat found; and,
-///   for a transcript, Files.ReadWrite not granted (teams-post's exit 3).
+/// - **Nothing is posted unless a [[share]] rule opts the meeting in, or the owner asks.** Each kind is "off", "ask" or
+///   "auto" (1.7.0): the hook posts a transcript on "auto" (the rule is the owner's yes) and raises a share/ask item on
+///   "ask"; check-shares does the same for finalised summaries' attendee versions (ShareChecks), and has shareable
+///   versions drafted (Shareable). `share summary` and `share transcript` post on request, previewed first.
+/// - **Hard stops hold a post back whatever a rule says**: a 1:1; a file under team/ or me/; a never_terms match; for a
+///   summary, a data-sensitivity line keeping it out of chats, broadcasts or pre-reads, a draft, or unanswered owner
+///   items; external attendees (unless external = true); no chat found; and, for a transcript, Files.ReadWrite not
+///   granted (teams-post's exit 3). A post a rule would have made by itself becomes a share/ask item with the reasons.
 /// - **Never twice:** each post is recorded in the state file and as a `shared:` line in the summary's frontmatter
 ///   (carried in when the summary is drafted later), and teams-post refuses a file twice in a chat.</summary>
 public static partial class Share
 {
+    /// <summary>Before 1.7.0, a post a hard stop held back; now raised as AskType with its reasons.</summary>
     public const string HeldType = "share/held";
     public const string FailedType = "share/failed";
+
+    /// <summary>1.7.0: something ready for the owner's OK (a transcript, an attendee version), or a post a rule would have
+    /// made by itself but a hard stop held back (its reasons say why).</summary>
+    public const string AskType = "share/ask";
+
+    /// <summary>1.7.0: a shareable version drafted, for the owner to review (or one an "auto" rule couldn't post).</summary>
+    public const string ShareableDraftType = "share/shareable-draft";
+
+    /// <summary>In shareable_to and --to: the meeting's own chat.</summary>
+    public const string MeetingChat = "meeting";
 
     [GeneratedRegex(@"^\*\*(?<title>.+?)-(?<date>\d{8})_(?<time>\d{6})(?<utc>UTC)?-Meeting (?:Recording|Transcript)\*\*[ \t]*$",
         RegexOptions.CultureInvariant)]
@@ -202,14 +323,14 @@ public static partial class Share
 
     private static IFormatProvider En => CultureInfo.InvariantCulture;
 
-    private static string Day(DateOnly date) => date.ToString("d MMM yyyy", En);
+    internal static string Day(DateOnly date) => date.ToString("d MMM yyyy", En);
 
     // ---------------------------------------------------------------- hard stops
 
     /// <summary>Why a post must be held back, whatever the rule says (empty: it may go). text is what would be posted
     /// (the transcript, or the summary file); paths are the files involved, relative to the workspace.</summary>
     public static List<string> HardStops(Config config, ShareRule rule, IEnumerable<string> paths, string text, MeetingRef? meeting,
-        MeetingInfo? found, string? summary = null, string externalHint = "the rule doesn't say external = true")
+        MeetingInfo? found, string? summary = null, string externalHint = "the rule doesn't say external = true", bool sensitivity = true)
     {
         var reasons = new List<string>();
         var sharing = config.Sharing;
@@ -227,7 +348,8 @@ public static partial class Share
                 reasons.Add($"a need-to-know term appears in it (never_terms[{i}])");
         if (summary is not null)
         {
-            if (KeepOutOfChats().IsMatch(Frontmatter(summary)))
+            // Not for a shareable version (1.7.0): it was written for sharing, and reviewed or earned "auto".
+            if (sensitivity && KeepOutOfChats().IsMatch(Frontmatter(summary)))
                 reasons.Add("its data-sensitivity line keeps it out of chats, broadcasts or pre-reads");
             if (DraftStatus().IsMatch(Frontmatter(summary)) || summary.Contains("[DRAFT]", StringComparison.Ordinal))
                 reasons.Add("it's still a draft (status: draft or [DRAFT])");
@@ -307,10 +429,16 @@ public static partial class Share
     /// <summary>The shared: entries in a summary's frontmatter ("transcript 2026-11-25 10:42", ...).</summary>
     public static List<string> SharedEntries(string summary)
     {
-        var match = SharedLine().Match(Frontmatter(summary));
-        return match.Success
-            ? match.Groups["items"].Value.Split(',').Select(e => e.Trim()).Where(e => e.Length > 0).ToList()
-            : [];
+        var front = Frontmatter(summary);
+        var match = SharedLine().Match(front);
+        if (!match.Success)
+            return [];
+        // Read as the flat subset of YAML (1.7.0: an entry with a comma or a colon in it is quoted); the old split if
+        // the line doesn't read that way.
+        var line = "---\n" + match.Value + "\n---\n";
+        return FM.Check(line).Count == 0
+            ? FM.Read(line).List("shared").Select(e => e.Trim()).Where(e => e.Length > 0).ToList()
+            : match.Groups["items"].Value.Split(',').Select(e => e.Trim()).Where(e => e.Length > 0).ToList();
     }
 
     /// <summary>The summary with an entry added to its frontmatter's shared: line (made if missing); unchanged if it
@@ -323,9 +451,9 @@ public static partial class Share
             return text;
         var line = SharedLine().Match(front);
         var updated = line.Success
-            ? front[..line.Index] + $"shared: [{string.Join(", ", SharedEntries(text).Append(entry))}]{line.Groups["comment"].Value}"
+            ? front[..line.Index] + $"shared: {FM.List(SharedEntries(text).Append(entry))}{line.Groups["comment"].Value}"
               + front[(line.Index + line.Length)..]
-            : front[..front.LastIndexOf("---", StringComparison.Ordinal)] + $"shared: [{entry}]\n---" + front[(front.LastIndexOf("---", StringComparison.Ordinal) + 3)..];
+            : front[..front.LastIndexOf("---", StringComparison.Ordinal)] + $"shared: {FM.List([entry])}\n---" + front[(front.LastIndexOf("---", StringComparison.Ordinal) + 3)..];
         return updated + text[front.Length..];
     }
 
@@ -366,7 +494,12 @@ public static partial class Share
         try
         {
             return (JsonNode.Parse(File.ReadAllBytes(path)) as JsonArray ?? [])
-                .Select(n => new SharedRecord((string?)n?["transcript"] ?? "", (string?)n?["kind"] ?? "", (string?)n?["chat"] ?? "", (string?)n?["at"] ?? ""))
+                .Select(n => new SharedRecord((string?)n?["transcript"] ?? "", (string?)n?["kind"] ?? "", (string?)n?["chat"] ?? "", (string?)n?["at"] ?? "")
+                {
+                    To = (string?)n?["to"],
+                    Edited = n?["edited"] is JsonValue e && e.TryGetValue<bool>(out var edited) ? edited : null,
+                    By = (string?)n?["by"],
+                })
                 .ToList();
         }
         catch (JsonException error)
@@ -375,19 +508,34 @@ public static partial class Share
         }
     }
 
-    private static void AddState(Config config, SharedRecord record)
+    internal static void AddState(Config config, SharedRecord record)
     {
+        using var held = new NamedLock("meeting-summaries-share-state");
+        held.Acquire(30);
         var records = LoadState(config);
         records.Add(record);
-        var array = new JsonArray(records.Select(r => (JsonNode?)new JsonObject
+        var array = new JsonArray(records.Select(r =>
         {
-            ["transcript"] = r.Transcript, ["kind"] = r.Kind, ["chat"] = r.Chat, ["at"] = r.At,
+            var item = new JsonObject { ["transcript"] = r.Transcript, ["kind"] = r.Kind, ["chat"] = r.Chat, ["at"] = r.At };
+            if (r.To is not null)
+                item["to"] = r.To;
+            if (r.Edited is { } edited)
+                item["edited"] = edited;
+            if (r.By is not null)
+                item["by"] = r.By;
+            return (JsonNode?)item;
         }).ToArray());
         var path = config.Sharing.StateFile;
         Directory.CreateDirectory(Paths.Parent(path));
         File.WriteAllText(path + ".tmp", array.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n", new UTF8Encoding(false));
         File.Move(path + ".tmp", path, overwrite: true);
     }
+
+    /// <summary>A record's entry on the summary's shared: line: "transcript part2 ...", "summary ...", "shareable
+    /// sys-dev 2026-12-01 14:34", "shareable copy ...".</summary>
+    public static string EntryFor(SharedRecord record) => record.Kind == "shareable"
+        ? $"shareable {record.To ?? MeetingChat} {record.At}"
+        : $"{Label(record.Kind, record.Transcript)} {record.At}";
 
     /// <summary>A summary being drafted gets the shared: entries of the transcripts already posted.</summary>
     public static string CarryInto(Config config, string summary, IEnumerable<string> relTranscripts)
@@ -396,29 +544,35 @@ public static partial class Share
             return summary;
         var wanted = relTranscripts.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var record in LoadState(config).Where(r => wanted.Contains(r.Transcript)))
-            summary = WithShared(summary, $"{Label(record.Kind, record.Transcript)} {record.At}");
+            summary = WithShared(summary, EntryFor(record));
         return summary;
     }
 
-    // ---------------------------------------------------------------- raising what's held
+    // ---------------------------------------------------------------- raising what needs the owner
 
-    private static void Raise(Config config, SummariesHost host, Action<string> log, string type, string rel, string title, string kind,
-        IReadOnlyList<string> reasons)
+    /// <summary>An item in the review queue (with no queue, a notification): a share/ask item (ready for the owner's
+    /// OK, or held, with reasons), a share/shareable-draft or a share/failed one. Only a failure is also notified.</summary>
+    internal static void Raise(Config config, SummariesHost host, Action<string> log, string type, string rel, string title, string kind,
+        IReadOnlyList<string> reasons, JsonObject? extra = null)
     {
-        log($"{rel}: {kind} {(type == HeldType ? "held" : "not posted")}: {string.Join("; ", reasons)}");
+        log($"{rel}: {kind} " + (type == FailedType ? "not posted" : reasons.Count > 0 ? "held" : "raised for the owner")
+            + (reasons.Count > 0 ? ": " + string.Join("; ", reasons) : ""));
         if (config.Review is { } review)
         {
             try
             {
-                review.Open().Add(review.Source, type, new JsonObject
+                var fields = new JsonObject
                 {
                     ["arrived"] = host.Now().ToString("yyyy-MM-ddTHH:mm:ss", En),
                     ["path"] = rel,
                     ["title"] = title,
                     ["kind"] = kind,
                     ["reasons"] = new JsonArray(reasons.Select(r => (JsonNode?)JsonValue.Create(r)).ToArray()),
-                });
-                if (type == HeldType)
+                };
+                foreach (var (key, value) in extra ?? [])
+                    fields[key] = value?.DeepClone();
+                review.Open().Add(review.Source, type, fields);
+                if (type != FailedType)
                     return;
             }
             catch (Exception error) when (error is not OutOfMemoryException)
@@ -426,8 +580,23 @@ public static partial class Share
                 log($"  review queue failed: {error.Message}");
             }
         }
-        host.Notify(type == HeldType ? "A meeting's transcript was held back" : "A meeting's transcript wasn't posted",
-            [title, reasons[0], $"Log: {config.LogFile}"]);
+        var what = kind switch { "summary" => "attendee version", "shareable" => "shareable version", _ => "transcript" };
+        host.Notify(type == FailedType ? $"A meeting's {what} wasn't posted" : $"A meeting's {what} needs you",
+            [title, reasons.Count > 0 ? reasons[0] : "Ready for your OK", $"Log: {config.LogFile}"]);
+    }
+
+    /// <summary>A message file written for a preview, unless the owner has edited the one written last time (its
+    /// fingerprint, kept in the checks state, no longer matches): then it's kept as they left it. Returns whether it
+    /// was kept (edited).</summary>
+    internal static bool WriteMessage(Config config, string path, string text)
+    {
+        var state = ShareChecks.Load(config);
+        if (File.Exists(path) && state.Previews.TryGetValue(path, out var written) && ShareChecks.Fingerprint(PyStr.ReadText(path)) != written)
+            return true;
+        Directory.CreateDirectory(Paths.Parent(path));
+        PyStr.WriteText(path, text);
+        ShareChecks.Update(config, s => s.Previews[path] = ShareChecks.Fingerprint(text));
+        return false;
     }
 
     private static string Tail(Completed done) =>
@@ -442,7 +611,7 @@ public static partial class Share
         return text.ToString().Trim().TrimEnd('.');
     }
 
-    private static string MessageFile(Config config, string transcript, string kind) =>
+    internal static string MessageFile(Config config, string transcript, string kind) =>
         Path.Combine(config.Sharing.Folder, SafeName($"{SeriesOf(transcript)}-{Paths.Stem(transcript)}-{kind}.md"));
 
     private static IMeetingFinder? Finder(Config config, SummariesHost host, Action<string> log)
@@ -458,10 +627,21 @@ public static partial class Share
         }
     }
 
-    private static MeetingInfo? Lookup(IMeetingFinder? finder, MeetingRef? meeting, Action<string> log)
+    private static MeetingInfo? Lookup(IMeetingFinder? finder, MeetingRef? meeting, Action<string> log) =>
+        Lookup(finder, meeting, log, out _);
+
+    /// <summary>The meeting as the calendar has it, or null; failed says the calendar couldn't be read (a sign-in, a
+    /// network error), as against the meeting not being in it, so an unattended check can try again later.</summary>
+    internal static MeetingInfo? Lookup(IMeetingFinder? finder, MeetingRef? meeting, Action<string> log, out bool failed)
     {
-        if (finder is null || meeting is null)
+        failed = false;
+        if (meeting is null)
             return null;
+        if (finder is null)
+        {
+            failed = true;
+            return null;
+        }
         try
         {
             return finder.Find(meeting);
@@ -469,18 +649,27 @@ public static partial class Share
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             log($"  the calendar couldn't be read: {error.Message}");
+            failed = true;
             return null;
         }
     }
 
+    /// <summary>The meeting as the calendar has it (made the first time it's needed); see Lookup.</summary>
+    internal static MeetingInfo? FindMeeting(Config config, SummariesHost host, MeetingRef? meeting, Action<string> log, out bool failed)
+    {
+        failed = false;
+        return meeting is null ? null : Lookup(Finder(config, host, log), meeting, log, out failed);
+    }
+
     // ---------------------------------------------------------------- the transcript, from the hook
 
-    /// <summary>The hook's step: each transcript just filed whose meeting a rule opts in (transcript = true) is posted
-    /// to the meeting's chat with the file attached, unless a hard stop holds it back (raised as share/held). No rule:
-    /// nothing happens, and nothing signs in.</summary>
+    /// <summary>The hook's step: each transcript just filed whose meeting a rule opts in is posted to the meeting's chat
+    /// with the file attached (transcript = "auto"), or raised as a share/ask item with the preview for the owner's OK
+    /// ("ask", 1.7.0). A hard stop holds an "auto" post back and raises it as a share/ask item with the reasons. No
+    /// rule: nothing happens, and nothing signs in.</summary>
     public static void Transcripts(Config config, IReadOnlyList<string> files, Action<string> log, SummariesHost host)
     {
-        var rules = config.Sharing.Rules.Where(r => r.Transcript).ToList();
+        var rules = config.Sharing.Rules.Where(r => r.Transcript != ShareMode.Off).ToList();
         if (rules.Count == 0)
             return;
         IMeetingFinder? finder = null;
@@ -520,13 +709,22 @@ public static partial class Share
                 continue;   // the organiser isn't the rule's
             var check = CheckTranscript(config, file, rel, text, meeting, found, rule, host);
             var title = check.Title;
+            var command = new JsonObject { ["command"] = $"meeting-summaries share transcript \"{rel}\" --yes", ["mode"] = Lower(rule.Transcript) };
             if (check.Reasons.Count > 0)
             {
-                Raise(config, host, log, HeldType, rel, title, "transcript", check.Reasons);
+                Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript", check.Reasons, command);
+                continue;
+            }
+            if (rule.Transcript == ShareMode.Ask)
+            {
+                var (_, message, _) = TranscriptPost(config, file, check, yes: false);
+                command["message"] = message;
+                command["preview"] = PyStr.ReadText(message);
+                Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript ready to post", "transcript", [], command);
                 continue;
             }
 
-            var argv = TranscriptPost(config, file, check, yes: true);
+            var (argv, _, edited) = TranscriptPost(config, file, check, yes: true);
             Completed done;
             try
             {
@@ -539,8 +737,8 @@ public static partial class Share
             }
             if (done.ExitCode == 3)
             {
-                Raise(config, host, log, HeldType, rel, title, "transcript",
-                    ["ready to post, but attaching it needs Files.ReadWrite, which the sign-in doesn't hold yet (teams-post sign-in --files)"]);
+                Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript",
+                    ["ready to post, but attaching it needs Files.ReadWrite, which the sign-in doesn't hold yet (teams-post sign-in --files)"], command);
                 continue;
             }
             if (done.ExitCode != 0)
@@ -548,10 +746,16 @@ public static partial class Share
                 Raise(config, host, log, FailedType, rel, title, "transcript", [$"teams-post exited {done.ExitCode}: {Tail(done)}"]);
                 continue;
             }
-            Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log);
+            Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log, edited, "auto");
             log($"{rel}: transcript posted to the meeting's chat ({rule.Why})");
         }
     }
+
+    /// <summary>"off", "ask" or "auto".</summary>
+    internal static string Lower(ShareMode mode) => mode.ToString().ToLowerInvariant();
+
+    /// <summary>A date as an item's title gives it: "2 Dec".</summary>
+    internal static string Short(DateOnly date) => date.ToString("d MMM", En);
 
     /// <summary>The state file's record of this transcript's post, or null if it has none.</summary>
     private static SharedRecord? StateRecord(Config config, string rel) =>
@@ -579,28 +783,29 @@ public static partial class Share
         return new TranscriptCheck(title, date, rule, found, attach, reasons);
     }
 
-    /// <summary>Writes the transcript's one-line message to share_folder and returns teams-post's command line for the
-    /// post (the file attached; --yes sends it). Only for a check with no reasons.</summary>
-    private static List<string> TranscriptPost(Config config, string file, TranscriptCheck check, bool yes)
+    /// <summary>Writes the transcript's one-line message to share_folder (kept as it is if the owner edited the one an
+    /// "ask" item showed them) and returns teams-post's command line for the post (the file attached; --yes sends it),
+    /// the message file, and whether the owner edited it. Only for a check with no reasons.</summary>
+    private static (List<string> Argv, string Message, bool Edited) TranscriptPost(Config config, string file, TranscriptCheck check, bool yes)
     {
         var message = MessageFile(config, file, "transcript");
-        Directory.CreateDirectory(Paths.Parent(message));
-        PyStr.WriteText(message, $"Transcript of {check.Title}, {Day(check.Date)}: speech-to-text, so names and terms may be wrong\n");
+        var edited = WriteMessage(config, message, $"Transcript of {check.Title}, {Day(check.Date)}: speech-to-text, so names and terms may be wrong\n");
         var name = SafeName($"{check.Title} {check.Date.ToString("yyyy-MM-dd", En)} transcript{Paths.Suffix(check.Attach)}");
         List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", check.Found!.ChatId!, message, "--attach", check.Attach, "--name", name];
         if (yes)
             argv.Add("--yes");
         if (check.Rule.External)
             argv.Add("--external");
-        return argv;
+        return (argv, message, edited);
     }
 
     /// <summary>Records a post: in the state file, and in the summary's frontmatter if the summary exists. Returns the
     /// summary it was recorded in, or null if there's none yet (a draft written later carries it in).</summary>
-    private static string? Recorded(Config config, string transcript, string rel, string kind, string chat, DateTime at, Action<string> log)
+    private static string? Recorded(Config config, string transcript, string rel, string kind, string chat, DateTime at, Action<string> log,
+        bool edited, string by)
     {
         var stamp = at.ToString("yyyy-MM-dd HH:mm", En);
-        AddState(config, new SharedRecord(rel, kind, chat, stamp));
+        AddState(config, new SharedRecord(rel, kind, chat, stamp) { To = MeetingChat, Edited = edited, By = by });
         var summary = Draft.SummaryPath(config, transcript);
         if (!File.Exists(summary))
             return null;
@@ -619,7 +824,7 @@ public static partial class Share
 
     /// <summary>share transcript: posts one transcript to its meeting's chat because the owner asked, whether or not a
     /// [[share]] rule opts the meeting in. A rule that names the meeting gives its settings (file, external), and
-    /// transcript = false is no bar, since the command is the request; with none, the transcript is attached as filed
+    /// transcript = "off" is no bar, since the command is the request; with none, the transcript is attached as filed
     /// and external attendees hold it back. --external allows them. The same checks, message and record as the hook's;
     /// a hold is said here, not raised. 0: previewed or posted; 1: held back, already posted, or (after --yes) a post
     /// that may have gone; 2: settings or arguments; teams-post's own code otherwise.</summary>
@@ -678,7 +883,7 @@ public static partial class Share
         }
         var found = meeting is null ? null : Lookup(Finder(config, host, Said), meeting, Said);
         var matched = found is null ? named.FirstOrDefault() : named.FirstOrDefault(r => r.OrganisedBy(found.Organiser));
-        var rule = matched ?? new ShareRule(null, null, null, Transcript: true, Summary: false, KeyPoints: false, File: "markdown",
+        var rule = matched ?? new ShareRule(null, null, null, Transcript: ShareMode.Auto, Summary: ShareMode.Off, KeyPoints: false, File: "markdown",
             External: false, Why: "posted on request");
         if (external)
             rule = rule with { External = true };
@@ -697,10 +902,10 @@ public static partial class Share
         output.WriteLine(matched is null
             ? $"On request: no [[share]] rule names this meeting, so the transcript goes as filed{(external ? ", external attendees allowed (--external)" : "")}."
             : $"On request, with the [[share]] rule that names this meeting: {matched.Why}");
-        if (matched is { Transcript: false })
-            output.WriteLine("Note: that rule says transcript = false, so the hook wouldn't post it; it goes because you asked.");
-        var argv = TranscriptPost(config, file, check, yes);
-        output.WriteLine($"The message is {MessageFile(config, file, "transcript")}; the file attached is {check.Attach}.");
+        if (matched is { Transcript: ShareMode.Off })
+            output.WriteLine("Note: that rule says transcript = \"off\", so the hook wouldn't post it; it goes because you asked.");
+        var (argv, message, edited) = TranscriptPost(config, file, check, yes);
+        output.WriteLine($"The message is {message}{(edited ? ", as you edited it" : "")}; the file attached is {check.Attach}.");
         output.WriteLine();
         Completed done;
         try
@@ -741,7 +946,8 @@ public static partial class Share
 
         var now = host.Now();
         var entry = $"{Label("transcript", rel)} {now.ToString("yyyy-MM-dd HH:mm", En)}";
-        var recordedIn = Recorded(config, file, rel, "transcript", check.Found!.ChatId!, now, log);
+        var recordedIn = Recorded(config, file, rel, "transcript", check.Found!.ChatId!, now, log, edited,
+            matched is { Transcript: ShareMode.Ask } ? "ask" : "request");
         output.WriteLine(recordedIn is null
             ? $"Recorded in share_state ({entry}); the summary, when it's drafted, carries it in."
             : $"Recorded in share_state and in {config.Relative(recordedIn)}: shared: {entry}");
@@ -749,11 +955,124 @@ public static partial class Share
         return 0;
     }
 
-    // ---------------------------------------------------------------- the summary, from the skill
+    // ---------------------------------------------------------------- a summary, and the meeting it's of
+
+    /// <summary>A summary as read for sharing: its text (LF), its transcripts (resolved), the first (or where it would
+    /// be), the series, the meeting (from the transcript's first line, else the frontmatter's title and date), and the
+    /// frontmatter's title.</summary>
+    internal sealed record SummaryInfo(string Path, string Text, List<string> Transcripts, string Transcript, string Series, MeetingRef? Meeting,
+        string? FrontTitle, DateOnly? FrontDate)
+    {
+        public string? Title => Meeting?.Title ?? FrontTitle;
+
+        /// <summary>The meeting's date: the recording's, the frontmatter's, or a date at the start of the file name.</summary>
+        public DateOnly? Date => Meeting?.Date ?? FrontDate
+            ?? (Paths.Name(Path).Length >= 10 && DateOnly.TryParseExact(Paths.Name(Path)[..10], "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var named) ? named : null);
+    }
+
+    /// <summary>A frontmatter field's value, quotes taken off (null if missing).</summary>
+    internal static string? Field(string front, string key) =>
+        Regex.Match(front, $@"^{Regex.Escape(key)}:[ \t]*(.+?)[ \t]*$", RegexOptions.Multiline) is { Success: true } m
+            ? m.Groups[1].Value.Trim().Trim('"', '\'')
+            : null;
+
+    internal static SummaryInfo ReadSummary(string summaryPath)
+    {
+        var summary = PyStr.ReadText(summaryPath).Replace("\r\n", "\n");
+        var front = Frontmatter(summary);
+        var transcripts = (Field(front, "transcript") ?? "").Trim('[', ']').Split(',').Select(t => t.Trim().Trim('"', '\''))
+            .Where(t => t.Length > 0).Select(t => PyPath.Resolve(Path.Combine(Paths.Parent(summaryPath), t))).ToList();
+        var transcript = transcripts.FirstOrDefault()
+                         ?? Path.Combine(Paths.Parent(Paths.Parent(summaryPath)), Paths.Name(summaryPath));
+        var meeting = File.Exists(transcript) ? Identify(PyStr.ReadText(transcript)) : null;
+        var frontTitle = Field(front, "title");
+        DateOnly? frontDate = DateOnly.TryParseExact(Field(front, "date"), "yyyy-MM-dd", En, DateTimeStyles.None, out var d) ? d : null;
+        if (meeting is null && frontTitle is not null && frontDate is { } day)
+            meeting = new MeetingRef(frontTitle, null, day);
+        return new SummaryInfo(summaryPath, summary, transcripts, transcript, SeriesOf(transcript), meeting, frontTitle, frontDate);
+    }
+
+    /// <summary>The rules that name a summary's meeting (by its series, and the recording's or the frontmatter's title).</summary>
+    internal static List<ShareRule> RulesFor(Config config, SummaryInfo info, Func<ShareRule, bool> where) =>
+        config.Sharing.Rules.Where(r => where(r) && (r.Names(info.Series, info.Title) || r.Names(info.Series, info.FrontTitle))).ToList();
+
+    /// <summary>Why a summary isn't finalised (empty: it is): still a draft, or owner questions left.</summary>
+    internal static List<string> NotFinalised(Config config, string summary)
+    {
+        var reasons = new List<string>();
+        if (DraftStatus().IsMatch(Frontmatter(summary)) || summary.Contains("[DRAFT]", StringComparison.Ordinal))
+            reasons.Add("it's still a draft (status: draft or [DRAFT])");
+        if (summary.Contains($"**[{config.Owner}]", StringComparison.Ordinal))
+            reasons.Add($"it still has [{config.Owner}] questions to answer");
+        return reasons;
+    }
+
+    /// <summary>The workspace-relative path a summary's records are kept under: its first transcript, else itself.</summary>
+    internal static string RecordKey(Config config, SummaryInfo info) =>
+        info.Transcripts.Count > 0 && File.Exists(info.Transcripts[0]) ? config.Relative(info.Transcripts[0]) : config.Relative(info.Path);
+
+    // ---------------------------------------------------------------- the attendee version
+
+    /// <summary>What posting a summary's attendee version would do: the rule (null: not opted in, NotOptedIn says why),
+    /// the meeting, the version and its message file, and why it must be held back. Posted: the shared: entry, if it's
+    /// already gone. OneVersion: the rule sends the shareable version to the meeting's chat instead. CalendarFailed: the
+    /// calendar couldn't be read, so an unattended check tries again later.</summary>
+    internal sealed record SummaryPlan(ShareRule? Rule, string? NotOptedIn, string? Posted, bool OneVersion, MeetingInfo? Found,
+        string MeetingTitle, DateOnly Date, string Attendee, string Message, List<string> Reasons, bool CalendarFailed);
+
+    internal static SummaryPlan PlanSummary(Config config, SummaryInfo info, Action<string> log, SummariesHost host)
+    {
+        var title = info.Title;
+        var candidates = RulesFor(config, info, r => r.Summary != ShareMode.Off);
+        var notOptedIn = $"Not opted in: no [[share]] rule with summary = \"ask\" or \"auto\" matches \"{title ?? Paths.Stem(info.Path)}\" (series {info.Series}). Nothing to post.";
+        var message = MessageFile(config, info.Transcript, "summary");
+        var date = info.Date ?? DateOnly.FromDateTime(host.Today());
+        SummaryPlan Plan(ShareRule? rule = null, string? why = null, string? posted = null, bool one = false, MeetingInfo? found = null,
+            string attendee = "", List<string>? reasons = null, bool failed = false) =>
+            new(rule, why, posted, one, found, found?.Subject ?? title ?? Paths.Stem(info.Path), date, attendee, message, reasons ?? [], failed);
+        if (candidates.Count == 0)
+            return Plan(why: notOptedIn);
+        if (SharedEntries(info.Text).FirstOrDefault(e => e.StartsWith("summary ", StringComparison.Ordinal)) is { } posted)
+            return Plan(candidates[0], posted: posted);
+        var found = FindMeeting(config, host, info.Meeting, log, out var failed);
+        var rule = found is null ? candidates[0] : candidates.FirstOrDefault(r => r.OrganisedBy(found.Organiser));
+        if (rule is null)
+            return Plan(why: notOptedIn + " (the rule's organiser isn't this meeting's)", found: found);
+        if (rule.ShareableReplacesSummary)
+            return Plan(rule, one: true, found: found);
+        var rels = info.Transcripts.Where(File.Exists).Select(config.Relative).Append(config.Relative(info.Path)).ToList();
+        var attendee = AttendeeVersion(info.Text, rule.KeyPoints, found?.Subject ?? title ?? Paths.Stem(info.Path), date, config.Sharing.Name ?? config.Owner);
+        var reasons = HardStops(config, rule, rels, attendee, info.Meeting, found, info.Text);
+        return Plan(rule, found: found, attendee: attendee, reasons: reasons, failed: failed);
+    }
+
+    /// <summary>teams-post's command line for an attendee version (its message file written first, unless the owner
+    /// edited the one they were shown), and whether it was edited.</summary>
+    internal static (List<string> Argv, bool Edited) SummaryPost(Config config, SummaryPlan plan, bool yes)
+    {
+        var edited = WriteMessage(config, plan.Message, plan.Attendee);
+        List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", plan.Found!.ChatId!, plan.Message];
+        if (yes)
+            argv.Add("--yes");
+        return (argv, edited);
+    }
+
+    /// <summary>Records an attendee version posted: in the state file and the summary's shared: line. Returns the entry.</summary>
+    internal static string RecordSummary(Config config, SummaryInfo info, SummaryPlan plan, bool edited, string by, SummariesHost host, Action<string> log)
+    {
+        var stamp = host.Now().ToString("yyyy-MM-dd HH:mm", En);
+        AddState(config, new SharedRecord(RecordKey(config, info), "summary", plan.Found!.ChatId!, stamp) { To = MeetingChat, Edited = edited, By = by });
+        var current = PyStr.ReadText(info.Path).Replace("\r\n", "\n");
+        var updated = WithShared(CarryInto(config, current, info.Transcripts.Where(File.Exists).Select(config.Relative)), $"summary {stamp}");
+        PyStr.WriteText(info.Path, updated);
+        log($"{config.Relative(info.Path)}: summary posted to the meeting's chat ({plan.Rule!.Why})");
+        return $"summary {stamp}";
+    }
 
     /// <summary>share summary: the finalised summary's attendee version, previewed (teams-post without --yes) or, with
-    /// yes, posted to the meeting's chat and recorded. 0: previewed, posted, or not opted in (it says which); 1: held
-    /// back, already posted, or teams-post refused; teams-post's own code otherwise.</summary>
+    /// yes, posted to the meeting's chat and recorded. 0: previewed, posted, not opted in, or one version per chat (it
+    /// says which); 1: held back, already posted, or teams-post refused; teams-post's own code otherwise.</summary>
     public static int Summary(Config config, string summaryPath, bool yes, Action<string> log, SummariesHost host)
     {
         var output = host.Out;
@@ -763,62 +1082,38 @@ public static partial class Share
             host.Err.WriteLine($"meeting-summaries: no summary at {summaryPath}");
             return 2;
         }
-        var summary = PyStr.ReadText(summaryPath).Replace("\r\n", "\n");
-        var front = Frontmatter(summary);
-        string? Field(string key) => Regex.Match(front, $@"^{key}:[ \t]*(.+?)[ \t]*$", RegexOptions.Multiline) is { Success: true } m
-            ? m.Groups[1].Value.Trim().Trim('"', '\'')
-            : null;
-        var transcripts = (Field("transcript") ?? "").Trim('[', ']').Split(',').Select(t => t.Trim().Trim('"', '\''))
-            .Where(t => t.Length > 0).Select(t => PyPath.Resolve(Path.Combine(Paths.Parent(summaryPath), t))).ToList();
-        var transcript = transcripts.FirstOrDefault()
-                         ?? Path.Combine(Paths.Parent(Paths.Parent(summaryPath)), Paths.Name(summaryPath));
-        var series = SeriesOf(transcript);
-        var meeting = File.Exists(transcript) ? Identify(PyStr.ReadText(transcript)) : null;
-        if (meeting is null && Field("title") is { } frontTitle && DateOnly.TryParseExact(Field("date"), "yyyy-MM-dd", En, DateTimeStyles.None, out var frontDate))
-            meeting = new MeetingRef(frontTitle, null, frontDate);
-        var title = meeting?.Title ?? Field("title");
-        var candidates = config.Sharing.Rules.Where(r => r.Summary && (r.Names(series, title) || r.Names(series, Field("title")))).ToList();
-        string NotOptedIn() => $"Not opted in: no [[share]] rule with summary = true matches \"{title ?? Paths.Stem(summaryPath)}\" (series {series}). Nothing to post.";
-        if (candidates.Count == 0)
+        var info = ReadSummary(summaryPath);
+        var plan = PlanSummary(config, info, log, host);
+        if (plan.NotOptedIn is { } why)
         {
-            output.WriteLine(NotOptedIn());
+            output.WriteLine(why);
             return 0;
         }
-        var message = MessageFile(config, transcript, "summary");
-        if (SharedEntries(summary).FirstOrDefault(e => e.StartsWith("summary ", StringComparison.Ordinal)) is { } posted)
+        if (plan.Posted is { } posted)
         {
-            output.WriteLine($"Already posted ({posted}). To correct it, edit {message} and run: teams-post edit \"{message}\"");
+            output.WriteLine($"Already posted ({posted}). To correct it, edit {plan.Message} and run: teams-post edit \"{plan.Message}\"");
             return 1;
         }
-        var found = Lookup(Finder(config, host, log), meeting, log);
-        var rule = found is null ? candidates[0] : candidates.FirstOrDefault(r => r.OrganisedBy(found.Organiser));
-        if (rule is null)
+        if (plan.OneVersion)
         {
-            output.WriteLine(NotOptedIn() + " (the rule's organiser isn't this meeting's)");
+            output.WriteLine("One version per chat: the rule posts the shareable version to the meeting's chat, so the attendee version "
+                             + "doesn't go there too. Nothing to post (share shareable posts the shareable version).");
             return 0;
         }
-        var meetingTitle = found?.Subject ?? title ?? Paths.Stem(summaryPath);
-        var date = meeting?.Date ?? DateOnly.FromDateTime(host.Today());
-        var rels = transcripts.Where(File.Exists).Select(config.Relative).Append(config.Relative(summaryPath)).ToList();
-        var attendee = AttendeeVersion(summary, rule.KeyPoints, meetingTitle, date, config.Sharing.Name ?? config.Owner);
-        var reasons = HardStops(config, rule, rels, attendee, meeting, found, summary);
-        if (reasons.Count > 0)
+        var rule = plan.Rule!;
+        if (plan.Reasons.Count > 0)
         {
             output.WriteLine($"Held back, not posted ({config.Relative(summaryPath)}):");
-            foreach (var reason in reasons)
+            foreach (var reason in plan.Reasons)
                 output.WriteLine($"  - {reason}");
-            log($"{config.Relative(summaryPath)}: summary held: {string.Join("; ", reasons)}");
+            log($"{config.Relative(summaryPath)}: summary held: {string.Join("; ", plan.Reasons)}");
             return 1;
         }
 
-        Directory.CreateDirectory(Paths.Parent(message));
-        PyStr.WriteText(message, attendee);
+        var (argv, edited) = SummaryPost(config, plan, yes);
         output.WriteLine($"Opted in: {rule.Why}");
-        output.WriteLine($"The attendee version is {message}.");
+        output.WriteLine($"The attendee version is {plan.Message}{(edited ? ", as you edited it" : "")}.");
         output.WriteLine();
-        List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", found!.ChatId!, message];
-        if (yes)
-            argv.Add("--yes");
         var done = host.RunTool(argv, Paths.Parent(config.Path));
         output.Write(done.StandardOutput);
         if (done.StandardError.Length > 0)
@@ -826,13 +1121,8 @@ public static partial class Share
         if (done.ExitCode != 0 || !yes)
             return done.ExitCode;
 
-        var stamp = host.Now().ToString("yyyy-MM-dd HH:mm", En);
-        var rel = transcripts.Count > 0 && File.Exists(transcripts[0]) ? config.Relative(transcripts[0]) : config.Relative(summaryPath);
-        AddState(config, new SharedRecord(rel, "summary", found.ChatId!, stamp));
-        var updated = WithShared(CarryInto(config, summary, transcripts.Where(File.Exists).Select(config.Relative)), $"summary {stamp}");
-        PyStr.WriteText(summaryPath, updated);
-        output.WriteLine($"Recorded in {config.Relative(summaryPath)}: shared: summary {stamp}");
-        log($"{config.Relative(summaryPath)}: summary posted to the meeting's chat ({rule.Why})");
+        var entry = RecordSummary(config, info, plan, edited, "ask", host, log);
+        output.WriteLine($"Recorded in {config.Relative(summaryPath)}: shared: {entry}");
         return 0;
     }
 }

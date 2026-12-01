@@ -74,6 +74,12 @@ public sealed class Workspace : IDisposable
     public List<(IReadOnlyList<string> Argv, string Cwd)> ToolRuns { get; } = [];
     public int ToolExit { get; set; }
 
+    /// <summary>What the faked doc-filer pdf answers (1.7.0).</summary>
+    public int PdfExit { get; set; }
+
+    /// <summary>check-shares' scheduled task, faked (1.7.0).</summary>
+    public FakeTask Task { get; } = new();
+
     public Workspace(string extraSettings = "")
     {
         Directory.CreateDirectory(Path.Combine(Work, "meetings", "alex"));
@@ -112,8 +118,16 @@ public sealed class Workspace : IDisposable
         RunTool = (argv, cwd) =>
         {
             ToolRuns.Add((argv, cwd));
+            // doc-filer pdf, faked (1.7.0): writes the --output file, unless PdfExit says it failed.
+            if (argv.Count > 1 && argv[1] == "pdf")
+            {
+                if (PdfExit == 0)
+                    File.WriteAllText(argv[argv.ToList().IndexOf("--output") + 1], "%PDF-fake");
+                return new Completed(PdfExit, "", PdfExit == 0 ? "" : "Edge failed (fake)");
+            }
             return new Completed(ToolExit, ToolExit == 0 ? "Sent 1763370000001.\nRead back OK.\n" : "Not sent (fake)\n", "");
         },
+        CheckSharesTask = () => Task,
         RunAfterDraft = (argv, input, cwd) =>
         {
             AfterDrafts.Add((argv, input, cwd));
@@ -161,4 +175,32 @@ public sealed class FakeMeetings : IMeetingFinder
         Asked.Add(meeting);
         return Answer;
     }
+}
+
+/// <summary>A scheduled task, faked: never registered for real in a test.</summary>
+public sealed class FakeTask : ITask
+{
+    public string Name => "meeting-summaries check-shares";
+    public List<(string Exe, IReadOnlyList<string> Args, TaskSchedule Schedule)> Enabled { get; } = [];
+    public bool On { get; private set; }
+
+    public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Enable(exe, args, workingDir, TaskSchedule.Watcher);
+
+    public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule)
+    {
+        Enabled.Add((exe, args, schedule));
+        On = true;
+        return exe + " " + string.Join(' ', args);
+    }
+
+    public bool Disable()
+    {
+        var was = On;
+        On = false;
+        return was;
+    }
+
+    public bool Stop() => On;
+
+    public IReadOnlyDictionary<string, string>? Status() => On ? new Dictionary<string, string> { ["state"] = "Ready" } : null;
 }

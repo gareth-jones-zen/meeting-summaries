@@ -19,7 +19,11 @@ namespace MeetingSummaries;
 ///     meeting-summaries share summary &lt;summary&gt; [--yes]   preview (or post) a finalised summary's attendee version
 ///                                              to its meeting's chat, if a [[share]] rule opts the meeting in (1.5.0)
 ///     meeting-summaries share transcript &lt;transcript&gt; [--yes] [--external]   preview (or post) a transcript to its
-///                                              meeting's chat on request, rule or not (1.6.0)</summary>
+///                                              meeting's chat on request, rule or not (1.6.0)
+///     meeting-summaries check-shares           the 15-minute check: finalised summaries' posts and shareable versions (1.7.0)
+///     meeting-summaries shareable &lt;summary&gt;    draft a summary's shareable version (1.7.0)
+///     meeting-summaries share shareable &lt;file&gt;... [--to NAME]... [--yes]   post shareable versions (1.7.0)
+///     meeting-summaries share-stats            the posted-unedited run, by series and kind (1.7.0)</summary>
 public static class Cli
 {
     /// <summary>From the build (Directory.Build.props, or the release's -p:Version from its tag).</summary>
@@ -27,7 +31,7 @@ public static class Cli
         .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(Cli).Assembly)?.InformationalVersion ?? "unknown";
 
     public const string Usage = """
-        usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share} ...
+        usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats} ...
 
         meeting-summaries: a draft summary of each meeting transcript, written by Claude Code for you to review.
 
@@ -47,11 +51,21 @@ public static class Cli
                                                      preview (or, with --yes, post) a transcript to its meeting's
                                                      chat because you ask, rule or not; --external allows
                                                      attendees outside org_domains
+            meeting-summaries share shareable <file>... [--to NAME]... [--message FILE] [--copy-to DIR] [--external] [--yes]
+                                                     preview (or post) shareable versions with their PDF and
+                                                     Markdown, one post per chat (the rule's shareable_to, or --to)
+            meeting-summaries shareable <summary> [--raise]
+                                                     draft a finalised summary's shareable version now; --raise
+                                                     raises it for review (or, on "auto", posts it)
+            meeting-summaries check-shares           finalised summaries whose [[share]] rule says "ask" or "auto":
+                                                     raise, post, or have the shareable version drafted
+            meeting-summaries check-shares autostart on   run it every 15 minutes (off, status)
+            meeting-summaries share-stats [--json]   posts made without an edit, in a row, by series and kind
         """;
 
     private static int Bad(SummariesHost host, string message)
     {
-        host.Err.WriteLine("usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share} ...");
+        host.Err.WriteLine("usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats} ...");
         host.Err.WriteLine($"meeting-summaries: error: {message}");
         return 2;
     }
@@ -101,6 +115,11 @@ public static class Cli
                 return rest.Count == 0 ? Bad(host, "the following arguments are required: transcripts") : DictationCommand(rest, configPath, host);
             case "autostart":
                 // The queue belongs to the seat, so it's claude-headless's task.
+                if (rest.Count == 1 && rest[0] == "restart")
+                {
+                    host.Out.WriteLine("Nothing to restart: the queue's task starts a fresh run each time.");
+                    return 0;
+                }
                 if (rest.Count != 1 || rest[0] is not ("on" or "off" or "status"))
                     return Bad(host, "argument action: invalid choice (choose from 'on', 'off', 'status')");
                 return HeadlessCli.Run(["autostart", rest[0]], host.Headless());
@@ -108,11 +127,15 @@ public static class Cli
                 return rest.Count > 0 ? Bad(host, $"unrecognized arguments: {string.Join(' ', rest)}") : HeadlessCli.Run(["run-queue"], host.Headless());
             case "share":
                 return ShareCommand(rest, configPath, host);
+            case "check-shares":
+            case "shareable":
+            case "share-stats":
+                return SharingCommand(command, rest, configPath, host);
             case "hook":
             case "draft":
                 break;
             default:
-                return Bad(host, $"argument command: invalid choice: '{command}' (choose from 'config', 'draft', 'hook', 'check', 'dictation', 'autostart', 'run-queue', 'share')");
+                return Bad(host, $"argument command: invalid choice: '{command}' (choose from 'config', 'draft', 'hook', 'check', 'dictation', 'autostart', 'run-queue', 'share', 'check-shares', 'shareable', 'share-stats')");
         }
 
         string? transcriptArg = null, outArg = null;
@@ -245,11 +268,15 @@ public static class Cli
     }
 
     private const string ShareUsage =
-        "usage: meeting-summaries share summary <summary> [--yes] | share transcript <transcript> [--yes] [--external]";
+        "usage: meeting-summaries share summary <summary> [--yes] | share transcript <transcript> [--yes] [--external]"
+        + " | share shareable <file>... [--to NAME]... [--message FILE] [--copy-to DIR] [--external] [--yes]";
 
-    /// <summary>share summary &lt;summary&gt; [--yes]; share transcript &lt;transcript&gt; [--yes] [--external] (1.6.0).</summary>
+    /// <summary>share summary &lt;summary&gt; [--yes]; share transcript &lt;transcript&gt; [--yes] [--external] (1.6.0);
+    /// share shareable &lt;file&gt;... (1.7.0).</summary>
     private static int ShareCommand(List<string> rest, string? configPath, SummariesHost host)
     {
+        if (rest.Count > 0 && rest[0] == "shareable")
+            return ShareShareable(rest.Skip(1).ToList(), configPath, host);
         var yes = rest.Remove("--yes");
         var external = rest.Remove("--external");
         if (rest.Count != 2 || rest[0] is not ("summary" or "transcript") || rest[1].StartsWith('-') || (external && rest[0] == "summary"))
@@ -268,6 +295,123 @@ public static class Cli
         return rest[0] == "transcript"
             ? Share.TranscriptOnRequest(config, rest[1], yes, external, log, host)
             : Share.Summary(config, rest[1], yes, log, host);
+    }
+
+    private static int ShareShareable(List<string> rest, string? configPath, SummariesHost host)
+    {
+        var files = new List<string>();
+        var to = new List<string>();
+        string? message = null, copyTo = null;
+        bool yes = false, external = false;
+        for (var k = 0; k < rest.Count; k++)
+        {
+            var arg = rest[k];
+            string? Value() => k + 1 < rest.Count ? rest[++k] : null;
+            switch (arg)
+            {
+                case "--yes":
+                    yes = true;
+                    break;
+                case "--external":
+                    external = true;
+                    break;
+                case "--to":
+                    if (Value() is not { Length: > 0 } name)
+                        return Bad(host, "argument --to: expected a name (\"meeting\", a teams-post target, or a chat id)");
+                    to.Add(name);
+                    break;
+                case "--message":
+                    message = Value();
+                    if (message is null)
+                        return Bad(host, "argument --message: expected a file");
+                    break;
+                case "--copy-to":
+                    copyTo = Value();
+                    if (copyTo is null)
+                        return Bad(host, "argument --copy-to: expected a folder");
+                    break;
+                default:
+                    if (arg.StartsWith('-'))
+                        return Bad(host, ShareUsage);
+                    files.Add(arg);
+                    break;
+            }
+        }
+        if (files.Count == 0)
+            return Bad(host, ShareUsage);
+        if (LoadFor(configPath, host) is not { } config)
+            return 2;
+        var log = Logger.Create(config.LogFile, null, stampEcho: false);
+        try
+        {
+            return Shareable.Post(config, files, to, message is null ? null : PyPath.Resolve(message), copyTo, external, yes, log, host);
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            host.Err.WriteLine($"meeting-summaries: {error.Message}");
+            return 1;
+        }
+    }
+
+    private static Config? LoadFor(string? configPath, SummariesHost host)
+    {
+        try
+        {
+            return Config.Load(configPath, host.Env);
+        }
+        catch (ConfigError error)
+        {
+            host.Err.WriteLine(error.Message);
+            return null;
+        }
+    }
+
+    /// <summary>check-shares [autostart on|off|status|restart]; shareable &lt;summary&gt; [--raise]; share-stats [--json] (1.7.0).</summary>
+    private static int SharingCommand(string command, List<string> rest, string? configPath, SummariesHost host)
+    {
+        if (command == "check-shares")
+        {
+            var autostart = rest.Count == 2 && rest[0] == "autostart" && rest[1] is "on" or "off" or "status" or "restart";
+            if (!autostart && rest.Count != 0)
+                return Bad(host, "usage: meeting-summaries check-shares [autostart on|off|status]");
+            if (LoadFor(configPath, host) is not { } c)
+                return 2;
+            if (autostart)
+                return ShareChecks.Autostart(rest[1], c, host);
+            var log = Logger.Create(c.LogFile, host.LogEcho, stampEcho: false);
+            try
+            {
+                return ShareChecks.Check(c, log, host);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                log($"check-shares FAILED: {error.Message}");
+                host.Notify("Checking summaries to share failed", [error.Message, $"Log: {c.LogFile}"]);
+                return 1;
+            }
+        }
+        if (command == "share-stats")
+        {
+            if (!(rest.Count == 0 || (rest.Count == 1 && rest[0] == "--json")))
+                return Bad(host, "usage: meeting-summaries share-stats [--json]");
+            return LoadFor(configPath, host) is { } c ? ShareChecks.StatsCommand(c, rest.Count == 1, host.Out) : 2;
+        }
+        var raise = rest.Remove("--raise");
+        if (rest.Count != 1 || rest[0].StartsWith('-'))
+            return Bad(host, "usage: meeting-summaries shareable <summary> [--raise]");
+        if (LoadFor(configPath, host) is not { } config)
+            return 2;
+        var draftLog = Logger.Create(config.LogFile, host.LogEcho, stampEcho: false);
+        try
+        {
+            return Shareable.Draft(config, rest[0], raise, draftLog, host);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            draftLog($"{Paths.Name(rest[0])}: shareable version FAILED: {error.Message}");
+            host.Notify("Shareable version failed", [Paths.Name(rest[0]), $"Log: {config.LogFile}"]);
+            return 1;
+        }
     }
 
     private static string? FirstTruthy(params JsonNode?[] values) =>

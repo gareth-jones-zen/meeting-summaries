@@ -44,6 +44,14 @@ public sealed class SummariesHost
     public IReadOnlyList<string> DraftCommand(Config config, string transcript) =>
         [Exe, "--config", config.Path, "draft", transcript];
 
+    /// <summary>The command line that drafts a summary's shareable version later, from the queue, and raises it (1.7.0).</summary>
+    public IReadOnlyList<string> ShareableCommand(Config config, string summary) =>
+        [Exe, "--config", config.Path, "shareable", summary, "--raise"];
+
+    /// <summary>check-shares' own scheduled task (1.7.0).</summary>
+    public Func<ITask> CheckSharesTask { get; init; } = () => new ScheduledTask(ShareChecks.TaskName,
+        "meeting-summaries: every 15 minutes, finalised summaries whose [[share]] rule asks for a post, a preview or a shareable version");
+
     /// <summary>Starts the queue runner in the background and returns at once (a second runner just exits).</summary>
     public Action StartQueueRunner { get; init; } = () => { };
 

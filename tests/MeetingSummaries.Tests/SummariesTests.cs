@@ -405,3 +405,42 @@ public class PathTests
         Assert.Equal("O'Brien 3D", Dictation.Title("o'brien 3d"));
     }
 }
+
+/// <summary>1.7.0: the draft's header repaired before it's written (background-tools-lib's Frontmatter), and the
+/// shared: line written so it reads back.</summary>
+public sealed class HeaderTests : IDisposable
+{
+    private readonly Workspace ws = new();
+
+    public void Dispose() => ws.Dispose();
+
+    [Fact]
+    public void A_header_line_that_doesnt_read_is_quoted_before_the_draft_is_written()
+    {
+        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("title: Catch-up\n", "title: Catch-up\ndata-sensitivity: Commercial: keep it out of chats\n"));
+        Assert.Equal("written", ws.Draft());
+        var text = Workspace.Read(ws.SummaryPath);
+        Assert.Contains("data-sensitivity: 'Commercial: keep it out of chats'\n", text);
+        Assert.Contains(ws.Log, l => l.Contains("frontmatter line(s) quoted: data-sensitivity", StringComparison.Ordinal));
+        Assert.DoesNotContain("doesn't read as YAML", text);
+    }
+
+    [Fact]
+    public void A_header_that_cant_be_repaired_is_put_to_the_reviewer()
+    {
+        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("title: Catch-up\n", "title: Catch-up\nnested:\n  key: value\n"));
+        Assert.Equal("written", ws.Draft());
+        var text = Workspace.Read(ws.SummaryPath);
+        var review = text[text.IndexOf("## For review", StringComparison.Ordinal)..text.IndexOf("## Purpose", StringComparison.Ordinal)];
+        Assert.Contains("- **[Noted]** The frontmatter doesn't read as YAML and wasn't repaired: line ", review);
+    }
+
+    [Fact]
+    public void Shared_entries_that_need_quotes_are_quoted_and_read_back()
+    {
+        var text = "---\ntitle: x\n---\n\n# x\n";
+        var once = Share.WithShared(Share.WithShared(text, "shareable team: a, b 2026-12-01 14:34"), "summary 2026-12-01 15:00");
+        Assert.Contains("shared: ['shareable team: a, b 2026-12-01 14:34', summary 2026-12-01 15:00]\n", once);
+        Assert.Equal(["shareable team: a, b 2026-12-01 14:34", "summary 2026-12-01 15:00"], Share.SharedEntries(once));
+    }
+}
