@@ -305,6 +305,39 @@ public sealed class ShareableTests : IDisposable
         Assert.Single(Items(ws, Share.AskType));
     }
 
+    [Fact]
+    public void Graph_throttling_the_calendar_just_after_a_wake_is_left_for_the_next_pass_and_not_notified()
+    {
+        // 1.8.3: every tool runs at once on a wake and Graph throttles the burst (3 Dec 2026). The calendar is only read
+        // here, and a read that fails is tried again next pass, so a 429 never reaches Settle or a notification.
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Finalised);
+        var utc = new DateTime(2026, 11, 12, 9, 30, 0, DateTimeKind.Utc);
+        var waits = 0;
+        ws.Settle = new SettleOptions
+        {
+            What = "check-shares",
+            Window = TimeSpan.FromMinutes(5),
+            Settling = new Settling(new FakeWakes(() => utc.AddSeconds(-30)), () => utc, TimeSpan.Zero),
+            Delay = (_, _) =>
+            {
+                waits++;
+                return Task.CompletedTask;
+            },
+        };
+        ws.Meetings.Fail = new M365Graph.GraphRequestException(System.Net.HttpStatusCode.TooManyRequests, "GET", "/me/calendarView",
+            "{\"error\":{\"code\":\"ApplicationThrottled\"}}");
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        Assert.NotEmpty(ws.Meetings.Asked);
+        Assert.Empty(Items(ws, Share.AskType));
+        Assert.Empty(ws.Notified);
+        Assert.Equal(0, waits);
+        ws.Meetings.Fail = null;
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        Assert.Single(Items(ws, Share.AskType));
+        Assert.Empty(ws.Notified);
+    }
+
     // ---------------------------------------------------------------- one version per chat
 
     [Fact]

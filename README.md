@@ -368,7 +368,9 @@ sign-in is tried again quietly** (background-tools-lib's Settle): after 15 secon
 `settle_minutes` (top level, usually from the base file; 0 to 60, default 5, 0 off) have passed. Each held try is one
 log line (`settle: held, not notified: ...`); only a failure still there afterwards is notified ("Checking summaries to
 share failed"), with when it started ("also failing since 08:44, just after waking"). At any other time a failure is
-notified at once, as before. Its record and `share_state` are replaced with a retry if another program has them open
+notified at once, as before. Graph throttling (a 429, or a 503 with a Retry-After; every tool runs at once on a wake)
+never gets that far (1.8.3): the calendar is only read, and a read that fails leaves the summary for the next pass,
+unnotified. Its record and `share_state` are replaced with a retry if another program has them open
 for a moment, and a replace that still fails names the file.
 
 ### Drafting the shareable version: `shareable`

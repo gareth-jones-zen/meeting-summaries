@@ -179,9 +179,14 @@ public sealed class FakeMeetings : IMeetingFinder
     public MeetingInfo? Answer { get; set; }
     public List<MeetingRef> Asked { get; } = [];
 
+    /// <summary>What reading the calendar throws instead of answering (Graph throttling, say).</summary>
+    public Exception? Fail { get; set; }
+
     public MeetingInfo? Find(MeetingRef meeting)
     {
         Asked.Add(meeting);
+        if (Fail is not null)
+            throw Fail;
         return Answer;
     }
 }
