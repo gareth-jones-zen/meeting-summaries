@@ -375,7 +375,10 @@ log line (`settle: held, not notified: ...`); only a failure still there afterwa
 share failed"), with when it started ("also failing since 08:44, just after waking"). At any other time a failure is
 notified at once, as before. Graph throttling (a 429, or a 503 with a Retry-After; every tool runs at once on a wake)
 never gets that far (1.8.3): the calendar is only read, and a read that fails leaves the summary for the next pass,
-unnotified. Its record and `share_state` are replaced with a retry if another program has them open
+unnotified. From 1.8.5 at most three Outlook requests are in flight at once across all the tools
+(background-tools-lib's cap; Exchange allows about four per app per mailbox): the calendar view waits for a slot,
+held for the call alone (a wait over 5 seconds is logged; after 2 minutes the call goes ahead anyway); the chats
+aren't capped. Its record and `share_state` are replaced with a retry if another program has them open
 for a moment, and a replace that still fails names the file.
 
 ### Drafting the shareable version: `shareable`
