@@ -2,6 +2,7 @@ using System.Text;
 using PyCompat;
 using Tomlyn;
 using Tomlyn.Model;
+using WinBackground;
 
 namespace MeetingSummaries;
 
@@ -60,7 +61,7 @@ public sealed class Config
         "after_draft", "review", "dictation", "timeout_minutes", "hook_drafts", "raise_transcripts", "raise",
         "share", "never_terms", "share_name", "org_domains", "teams_post", "share_state", "share_folder",
         "login_hint", "tenant", "msal_cache", "graph_scopes",
-        "share_style", "shareable_folder", "shareable_message", "pdf",
+        "share_style", "shareable_folder", "shareable_message", "pdf", Settling.SettingName,
     ];
 
     public const string Template = """
@@ -169,6 +170,16 @@ public sealed class Config
         catch (Exception error) when (error is not IOException and not UnauthorizedAccessException)
         {
             throw new ConfigError($"{full}: {error.Message}");
+        }
+        try
+        {
+            // settle_minutes (top level, usually from the base): how long after a wake or logon a check-shares failure is
+            // retried quietly rather than notified (background-tools-lib's Settle); 5 by default, 0 off.
+            Settling.Configure(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new ConfigError(error.Message);
         }
         var folder = Paths.Parent(full);
         string Text(string key, string fallback) => raw.TryGetValue(key, out var v) ? Str(v) : fallback;

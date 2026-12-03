@@ -526,9 +526,8 @@ public static partial class Share
             return (JsonNode?)item;
         }).ToArray());
         var path = config.Sharing.StateFile;
-        Directory.CreateDirectory(Paths.Parent(path));
-        File.WriteAllText(path + ".tmp", array.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n", new UTF8Encoding(false));
-        File.Move(path + ".tmp", path, overwrite: true);
+        AtomicFile.Write(path, new UTF8Encoding(false).GetBytes(array.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n"),
+            "meeting-summaries' record of what was posted (share_state)");
     }
 
     /// <summary>A record's entry on the summary's shared: line: "transcript part2 ...", "summary ...", "shareable

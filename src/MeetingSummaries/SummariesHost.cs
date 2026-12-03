@@ -33,6 +33,10 @@ public sealed class SummariesHost
     public Func<DateTime> Today { get; init; } = () => DateTime.Today;
     public Func<DateTime> Now { get; init; } = () => DateTime.Now;
 
+    /// <summary>How check-shares retries just after a wake or logon (background-tools-lib's Settle); the machine's own
+    /// wakes by default.</summary>
+    public SettleOptions Settle { get; init; } = new() { What = "check-shares" };
+
     /// <summary>meeting-summaries.exe, the console program: what a queued draft runs (with no window).</summary>
     public string Exe { get; init; } = Path.Combine(AppContext.BaseDirectory, "meeting-summaries.exe");
 

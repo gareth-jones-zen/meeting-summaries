@@ -296,6 +296,7 @@ public sealed class ShareableTests : IDisposable
         {
             Out = output, Err = new StringWriter(), Queue = ws.Queue, Today = () => new DateTime(2026, 11, 12), Now = () => new DateTime(2026, 11, 12, 9, 30, 0),
             Meetings = _ => throw new InvalidOperationException("signed out"), Notify = (_, _) => { }, CheckSharesTask = () => ws.Task,
+            Settle = ws.Settle,
         };
         Assert.Equal(0, Cli.Run(["--config", ws.Config.Path, "check-shares"], host));
         Assert.Empty(Items(ws, Share.AskType));

@@ -101,8 +101,13 @@ public sealed class Workspace : IDisposable
 
     public static string Read(string path) => PyStr.ReadText(path);
 
+    /// <summary>How check-shares retries just after a wake: never, unless a test is about it, whatever the machine did
+    /// a moment ago.</summary>
+    public SettleOptions Settle { get; set; } = new() { Window = TimeSpan.Zero };
+
     public SummariesHost Host(TextWriter? output = null, string stdin = "") => new()
     {
+        Settle = Settle,
         Out = output ?? new StringWriter(),
         Err = new StringWriter(),
         Stdin = () => new StringReader(stdin),

@@ -95,9 +95,8 @@ public static class ShareChecks
             ["drafts"] = Map(state.Drafts),
             ["previews"] = Map(state.Previews),
         };
-        Directory.CreateDirectory(Paths.Parent(path));
-        File.WriteAllText(path + ".tmp", root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n", new UTF8Encoding(false));
-        File.Move(path + ".tmp", path, overwrite: true);
+        AtomicFile.Write(path, new UTF8Encoding(false).GetBytes(root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n"),
+            "meeting-summaries' record of what check-shares has done");
     }
 
     private static string SinceKey(ShareRule rule, string kind) => $"{rule.Key}|{kind}";

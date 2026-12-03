@@ -68,6 +68,7 @@ ledger = "review-ledger.md"          # optional: see below
 include = ["**"]                     # which transcripts the hook drafts
 exclude = ["**/one-to-ones/**"]      # and which it never does
 after_draft = ["powershell", "-File", "x.ps1"]   # optional: run after each draft, with a JSON report on stdin
+settle_minutes = 5                   # optional (1.8.0; usually from the base): check-shares' quiet retries after a wake
 
 [review]                             # optional: note each draft in a review queue (see below)
 file = "%LOCALAPPDATA%/my-tools/review.json"
@@ -351,6 +352,14 @@ meeting-summaries check-shares autostart on     # task "meeting-summaries check-
 ```
 
 With no rule set to `"ask"` or `"auto"` for a summary kind, it reads nothing and signs in to nothing.
+
+**Just after a wake or logon (1.8.0), a pass that fails on a file another program has open, the network or the
+sign-in is tried again quietly** (background-tools-lib's Settle): after 15 seconds, then every 30, until it works or
+`settle_minutes` (top level, usually from the base file; 0 to 60, default 5, 0 off) have passed. Each held try is one
+log line (`settle: held, not notified: ...`); only a failure still there afterwards is notified ("Checking summaries to
+share failed"), with when it started ("also failing since 08:44, just after waking"). At any other time a failure is
+notified at once, as before. Its record and `share_state` are replaced with a retry if another program has them open
+for a moment, and a replace that still fails names the file.
 
 ### Drafting the shareable version: `shareable`
 

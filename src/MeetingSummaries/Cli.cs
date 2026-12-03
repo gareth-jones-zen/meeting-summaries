@@ -381,12 +381,14 @@ public static class Cli
             var log = Logger.Create(c.LogFile, host.LogEcho, stampEcho: false);
             try
             {
-                return ShareChecks.Check(c, log, host);
+                // A pass just after a wake or logon that fails on a file lock, the network or the sign-in is tried
+                // again quietly (after 15 s, then every 30 s) until settle_minutes have passed; only then notified.
+                return Settle.Run(() => ShareChecks.Check(c, log, host), log, host.Settle);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                log($"check-shares FAILED: {error.Message}");
-                host.Notify("Checking summaries to share failed", [error.Message, $"Log: {c.LogFile}"]);
+                log($"check-shares FAILED: {FailureText.Line(error)}{Settle.Note(error)}");
+                host.Notify("Checking summaries to share failed", [error.Message + Settle.Note(error), $"Log: {c.LogFile}"]);
                 return 1;
             }
         }
