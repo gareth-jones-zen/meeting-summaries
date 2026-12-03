@@ -24,8 +24,14 @@ meetings' content; nothing else.
 
 ```
 meeting-summaries config         # create the settings file and say where it is
-meeting-summaries autostart on   # drafts held up by Claude's usage limit carry on by themselves
+meeting-summaries autostart on   # only without claude-headless: drafts held up by Claude's usage limit carry on by themselves
 ```
+
+`autostart on` registers the seat's queue task, `claude-headless run-queue`, so it's **only needed when claude-headless
+isn't installed**. The right-hand kit installs claude-headless, whose own `autostart on` registers that task, so for a
+kit user it's already on: run here, it says "Autostart is already on: 'claude-headless run-queue' runs the whole
+queue, from ..." and exits 0 (any queue runner works every tool's jobs), and `autostart off` says to turn it off in
+claude-headless instead.
 
 It holds two programs: `meeting-summaries.exe`, for a console, and `meeting-summaries-background.exe`, the same
 program with no window, for hooks and the scheduled task. It runs Claude Code headless, copes with the usage limit
@@ -125,8 +131,8 @@ These came from reviewing the first hundred or so drafts:
 - **A meeting split across recordings is one meeting:** `x-part1.md` and `x-part2.md` get one
   summary, `summaries/x.md`, from every part.
 - **The usage limit doesn't lose drafts.** They're queued with the reset time and notified once;
-  `autostart on` works through the queue every 15 minutes, and so does the hook whenever a new
-  transcript arrives.
+  the queue task (claude-headless's `autostart on`, or this tool's when claude-headless isn't installed)
+  works through the queue every 15 minutes, and so does the hook whenever a new transcript arrives.
 
 ## Review queue: `[review]`
 
@@ -351,6 +357,10 @@ It runs from a task of its own, every 15 minutes, at logon and two minutes after
 meeting-summaries check-shares autostart on     # task "meeting-summaries check-shares" (off, status)
 ```
 
+When Task Scheduler refuses the change (busy, or the task belongs to another copy), it says why on one line, adding
+"Run `check-shares autostart on` again in a minute." where trying again may help, and exits 1 (1.8.2; before, a stack
+trace). The same goes for `autostart`.
+
 With no rule set to `"ask"` or `"auto"` for a summary kind, it reads nothing and signs in to nothing.
 
 **Just after a wake or logon (1.8.0), a pass that fails on a file another program has open, the network or the
@@ -435,7 +445,8 @@ a colon in it is quoted.
 
 Drafts wait in one queue per Claude seat (`%LOCALAPPDATA%\claude-headless\queue.json`), because every tool that
 runs Claude headless shares the same usage limit. `meeting-summaries run-queue` works through it now (every tool's
-jobs, not only drafts); `autostart on` registers a task, `claude-headless run-queue`, that does it every 15 minutes.
+jobs, not only drafts); `autostart on` registers a task, `claude-headless run-queue`, that does it every 15 minutes,
+unless claude-headless (or another queue runner) already has, when it says autostart is already on.
 
 ## Building
 

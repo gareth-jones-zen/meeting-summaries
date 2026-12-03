@@ -381,8 +381,21 @@ public static class ShareChecks
 
     // ---------------------------------------------------------------- its scheduled task
 
-    /// <summary>check-shares autostart on|off|status|restart: a task of its own, every 15 minutes and at logon.</summary>
+    /// <summary>check-shares autostart on|off|status|restart: a task of its own, every 15 minutes and at logon. A change
+    /// Task Scheduler refuses (busy, another copy's task) is one line and exit 1, not a stack trace.</summary>
     public static int Autostart(string action, Config config, SummariesHost host)
+    {
+        try
+        {
+            return ChangeTask(action, config, host);
+        }
+        catch (TaskChangeException error)
+        {
+            return TaskChangeException.Report(error, host.Err, $"check-shares autostart {action}");
+        }
+    }
+
+    private static int ChangeTask(string action, Config config, SummariesHost host)
     {
         var task = host.CheckSharesTask();
         switch (action)

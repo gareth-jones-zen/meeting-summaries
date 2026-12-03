@@ -94,7 +94,11 @@ public sealed class SummariesHost
         LogEcho = LogEcho,
         Queue = Queue,
         BackgroundCommand = () => (BackgroundExe, []),
+        Task = QueueTask,
     };
+
+    /// <summary>The seat's queue task ('claude-headless run-queue'), which `autostart` changes; a fake in tests.</summary>
+    public Func<ITask> QueueTask { get; init; } = () => new ScheduledTask(HeadlessCli.TaskName, HeadlessCli.TaskDescription);
 
     /// <summary>The real queue runner: the windowless twin's run-queue, detached.</summary>
     public static Action Detached(string backgroundExe) => () =>

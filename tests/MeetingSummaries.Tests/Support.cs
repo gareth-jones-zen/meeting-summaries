@@ -80,6 +80,9 @@ public sealed class Workspace : IDisposable
     /// <summary>check-shares' scheduled task, faked (1.7.0).</summary>
     public FakeTask Task { get; } = new();
 
+    /// <summary>The seat's queue task, which `autostart` changes through the library's HeadlessCli.</summary>
+    public FakeTask QueueTask { get; } = new() { Name = "claude-headless run-queue" };
+
     public Workspace(string extraSettings = "")
     {
         Directory.CreateDirectory(Path.Combine(Work, "meetings", "alex"));
@@ -133,6 +136,7 @@ public sealed class Workspace : IDisposable
             return new Completed(ToolExit, ToolExit == 0 ? "Sent 1763370000001.\nRead back OK.\n" : "Not sent (fake)\n", "");
         },
         CheckSharesTask = () => Task,
+        QueueTask = () => QueueTask,
         RunAfterDraft = (argv, input, cwd) =>
         {
             AfterDrafts.Add((argv, input, cwd));
@@ -185,14 +189,19 @@ public sealed class FakeMeetings : IMeetingFinder
 /// <summary>A scheduled task, faked: never registered for real in a test.</summary>
 public sealed class FakeTask : ITask
 {
-    public string Name => "meeting-summaries check-shares";
+    public string Name { get; init; } = "meeting-summaries check-shares";
     public List<(string Exe, IReadOnlyList<string> Args, TaskSchedule Schedule)> Enabled { get; } = [];
     public bool On { get; private set; }
+
+    /// <summary>What Task Scheduler says to a change (Enable, Disable), when it refuses one.</summary>
+    public TaskChangeException? Refuse { get; set; }
 
     public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Enable(exe, args, workingDir, TaskSchedule.Watcher);
 
     public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule)
     {
+        if (Refuse is not null)
+            throw Refuse;
         Enabled.Add((exe, args, schedule));
         On = true;
         return exe + " " + string.Join(' ', args);
@@ -200,6 +209,8 @@ public sealed class FakeTask : ITask
 
     public bool Disable()
     {
+        if (Refuse is not null)
+            throw Refuse;
         var was = On;
         On = false;
         return was;

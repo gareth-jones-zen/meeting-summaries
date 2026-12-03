@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using PyCompat;
+using WinBackground;
 
 namespace MeetingSummaries.Tests;
 
@@ -613,6 +614,53 @@ public sealed class ShareableTests : IDisposable
         Assert.Contains("every 15 minutes", output);
         Assert.Contains("Autostart is on", Run(ws, "check-shares", "autostart", "status").Output);
         Assert.Equal(0, Run(ws, "autostart", "restart").Code);
+    }
+
+    private static (int Code, string Out, string Err) RunBoth(Workspace ws, params string[] args)
+    {
+        var host = ws.Host();
+        var code = Cli.Run(["--config", ws.Config.Path, .. args], host);
+        return (code, host.Out.ToString()!.Replace("\r\n", "\n"), host.Err.ToString()!.Replace("\r\n", "\n"));
+    }
+
+    [Fact]
+    public void A_refused_check_shares_autostart_is_one_line_and_exit_1()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        ws.Task.Refuse = new TaskChangeException("Task Scheduler refused the change: access is denied", retry: true);
+        var (code, output, err) = RunBoth(ws, "check-shares", "autostart", "on");
+        Assert.Equal(1, code);
+        Assert.Equal("", output);
+        Assert.Equal("Task Scheduler refused the change: access is denied. Run `check-shares autostart on` again in a minute.\n", err);
+        var off = RunBoth(ws, "check-shares", "autostart", "off");
+        Assert.Equal((1, "Task Scheduler refused the change: access is denied. Run `check-shares autostart off` again in a minute.\n"),
+            (off.Code, off.Err));
+    }
+
+    [Fact]
+    public void Autostart_on_when_another_queue_runner_has_the_queue_task_is_already_on()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        const string other = @"C:\Users\x\AppData\Local\Programs\claude-headless\claude-headless-background.exe";
+        ws.QueueTask.Refuse = new TaskOwnedElsewhereException("claude-headless run-queue", @"\right-hand\x\", other,
+            $"The task 'claude-headless run-queue' runs {other}, not this copy.", "run-queue");
+        var (code, output, err) = RunBoth(ws, "autostart", "on");
+        Assert.Equal(0, code);
+        Assert.Equal($"Autostart is already on: 'claude-headless run-queue' runs the whole queue, from {other}.\n", output);
+        Assert.Equal("", err);
+        var off = RunBoth(ws, "autostart", "off");
+        Assert.Equal(1, off.Code);
+        Assert.Contains("turn it off there (`claude-headless autostart off`)", off.Err);
+    }
+
+    [Fact]
+    public void Another_refusal_of_the_queue_task_is_one_line_and_exit_1()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        ws.QueueTask.Refuse = new TaskChangeException("Task Scheduler is busy", retry: true);
+        var (code, _, err) = RunBoth(ws, "autostart", "on");
+        Assert.Equal(1, code);
+        Assert.Equal("Task Scheduler is busy. Run `autostart on` again in a minute.\n", err);
     }
 
     [Fact]
