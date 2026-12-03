@@ -74,6 +74,10 @@ public sealed class Workspace : IDisposable
     public List<(IReadOnlyList<string> Argv, string Cwd)> ToolRuns { get; } = [];
     public int ToolExit { get; set; }
 
+    /// <summary>What the faked teams-post prints when it succeeds, if not its usual "Sent ..." (1.8.4: who a file
+    /// wasn't shared with).</summary>
+    public string? ToolOutput { get; set; }
+
     /// <summary>What the faked doc-filer pdf answers (1.7.0).</summary>
     public int PdfExit { get; set; }
 
@@ -133,7 +137,7 @@ public sealed class Workspace : IDisposable
                     File.WriteAllText(argv[argv.ToList().IndexOf("--output") + 1], "%PDF-fake");
                 return new Completed(PdfExit, "", PdfExit == 0 ? "" : "Edge failed (fake)");
             }
-            return new Completed(ToolExit, ToolExit == 0 ? "Sent 1763370000001.\nRead back OK.\n" : "Not sent (fake)\n", "");
+            return new Completed(ToolExit, ToolExit == 0 ? ToolOutput ?? "Sent 1763370000001.\nRead back OK.\n" : "Not sent (fake)\n", "");
         },
         CheckSharesTask = () => Task,
         QueueTask = () => QueueTask,

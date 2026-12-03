@@ -494,6 +494,27 @@ public sealed class ShareableTests : IDisposable
     }
 
     [Fact]
+    public void Someone_teams_post_couldnt_share_the_files_with_is_said_and_recorded_per_chat()
+    {
+        // 1.8.4: teams-post 0.8.0 leaves out a chat member whose account wasn't found, and says so per file.
+        var ws = Drafted(this, Rule("shareable = \"ask\"\nshareable_to = [\"leadership\"]"));
+        Approve(ws);
+        ws.ToolOutput = "Uploaded x - summary.pdf and shared it with 4 people; not shared with: Lee Leaver (account not found).\n"
+                        + "Uploaded x - summary.md and shared it with 4 people; not shared with: Lee Leaver (account not found).\nSent 1.\n";
+        var (code, output) = Run(ws, "share", "shareable", ShareablePath(ws), "--yes");
+        Assert.Equal(0, code);
+        Assert.Contains("Recorded: shareable leadership 2026-11-12 09:30 (not shared with: Lee Leaver (account not found))", output);
+        Assert.Contains("Not shared with: Lee Leaver (account not found). teams-post left them out of the files' sharing", output);
+        Assert.Equal(["shareable leadership 2026-11-12 09:30 (not shared with: Lee Leaver (account not found))"],
+            Share.SharedEntries(Workspace.Read(Summary(ws))));
+        Assert.Equal("Lee Leaver (account not found)", Assert.Single(Share.LoadState(ws.Config)).NotSharedWith);
+        Assert.Contains("shareable to leadership: not shared with: Lee Leaver (account not found)", File.ReadAllText(Path.Combine(ws.Dir, "log.txt")));
+
+        // never twice
+        Assert.Contains("Already posted to leadership", Run(ws, "share", "shareable", ShareablePath(ws), "--yes").Output);
+    }
+
+    [Fact]
     public void An_edit_before_posting_is_recorded_and_breaks_the_run()
     {
         var ws = Drafted(this, Rule("shareable = \"ask\"\nshareable_to = [\"leadership\"]"));

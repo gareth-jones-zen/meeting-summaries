@@ -243,6 +243,11 @@ other reason, it's a **`share/failed`** item and a notification. A held summary 
   summary exists is carried into the draft when it's written. **A meeting recorded in parts** (`x-part1.md`,
   `x-part2.md`) has one summary, so its entries say which part went: `transcript part2 2026-11-12 10:15` (1.6.1). A
   trailing comment on the line (`]   # posted by hand`) is allowed and kept.
+- **Someone a file couldn't be shared with is said and recorded** (1.8.4). teams-post (0.8.0) leaves a chat member
+  whose account wasn't found (a leaver) out of an attachment's sharing and says "not shared with: Lee Leaver (account
+  not found)"; meeting-summaries passes that on for a transcript (the hook's post and `share transcript`) and a
+  shareable version: in its output and log, in `share_state` (`not_shared_with`), and on the `shared:` entry, as
+  `transcript 2026-11-12 09:42 (not shared with: Lee Leaver (account not found))`.
 - **A transcript is posted once**: the state says it was. **A summary is posted once**: its frontmatter says it was,
   and `share summary` says how to correct it instead (`teams-post edit` on its message file in `share_folder`).
   teams-post also refuses a file twice in a chat.

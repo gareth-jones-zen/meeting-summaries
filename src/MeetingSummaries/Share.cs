@@ -240,6 +240,10 @@ public sealed record SharedRecord(string Transcript, string Kind, string Chat, s
     public string? To { get; init; }
     public bool? Edited { get; init; }
     public string? By { get; init; }
+
+    /// <summary>Chat members a file wasn't shared with (1.8.4: teams-post leaves out an account it can't find, a
+    /// leaver say): "Lee Leaver (account not found)"; null when everyone got it.</summary>
+    public string? NotSharedWith { get; init; }
 }
 
 /// <summary>Posting a meeting's transcript and summary to its Teams chat, through teams-post (1.5.0).
@@ -289,6 +293,31 @@ public static partial class Share
     /// <summary>The frontmatter's shared: line, a trailing YAML comment allowed (kept when the line is rewritten).</summary>
     [GeneratedRegex(@"^shared:[ \t]*\[(?<items>[^\]\n]*)\](?<comment>[ \t]*#[^\n]*?)?[ \t]*$", RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex SharedLine();
+
+    /// <summary>teams-post's line for a file it uploaded and shared with all but some (0.8.0): "Uploaded x.md and shared
+    /// it with 14 people; not shared with: Lee Leaver (account not found)."</summary>
+    [GeneratedRegex(@"^Uploaded .+? and shared it with \d+ (?:person|people); not shared with: (?<who>.+?)\.?[ \t]*$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    private static partial Regex NotSharedLine();
+
+    /// <summary>Between two people in teams-post's list ("Lee Leaver (account not found), Sam Jones (account not
+    /// found)"): a comma after a closing bracket, so a name with a comma in it stays whole.</summary>
+    [GeneratedRegex(@"(?<=\))[ \t]*,[ \t]*", RegexOptions.CultureInvariant)]
+    private static partial Regex NotSharedBetween();
+
+    /// <summary>Who teams-post said a file wasn't shared with, from its output after a post (each person once, across
+    /// every file), or null when it said nothing of the kind. Square brackets become round ones, as the summary's
+    /// shared: line can't hold them.</summary>
+    public static string? NotSharedWith(string teamsPostOutput)
+    {
+        var people = NotSharedLine().Matches(teamsPostOutput.Replace("\r\n", "\n"))
+            .SelectMany(m => NotSharedBetween().Split(m.Groups["who"].Value).Select(p => p.Trim()))
+            .Where(p => p.Length > 0)
+            .Select(p => p.Replace('[', '(').Replace(']', ')'))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return people.Count == 0 ? null : string.Join(", ", people);
+    }
 
     /// <summary>A shared: entry that says which part of a split meeting's transcript went ("transcript part2 ...").</summary>
     [GeneratedRegex(@"^transcript[ \t]+part(?<n>\d+)(?![0-9A-Za-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -499,6 +528,7 @@ public static partial class Share
                     To = (string?)n?["to"],
                     Edited = n?["edited"] is JsonValue e && e.TryGetValue<bool>(out var edited) ? edited : null,
                     By = (string?)n?["by"],
+                    NotSharedWith = (string?)n?["not_shared_with"],
                 })
                 .ToList();
         }
@@ -523,6 +553,8 @@ public static partial class Share
                 item["edited"] = edited;
             if (r.By is not null)
                 item["by"] = r.By;
+            if (r.NotSharedWith is not null)
+                item["not_shared_with"] = r.NotSharedWith;
             return (JsonNode?)item;
         }).ToArray());
         var path = config.Sharing.StateFile;
@@ -531,10 +563,12 @@ public static partial class Share
     }
 
     /// <summary>A record's entry on the summary's shared: line: "transcript part2 ...", "summary ...", "shareable
-    /// sys-dev 2026-12-01 14:34", "shareable copy ...".</summary>
-    public static string EntryFor(SharedRecord record) => record.Kind == "shareable"
+    /// sys-dev 2026-12-01 14:34", "shareable copy ...", with " (not shared with: ...)" after it when teams-post left
+    /// someone out of a file's sharing (1.8.4).</summary>
+    public static string EntryFor(SharedRecord record) => (record.Kind == "shareable"
         ? $"shareable {record.To ?? MeetingChat} {record.At}"
-        : $"{Label(record.Kind, record.Transcript)} {record.At}";
+        : $"{Label(record.Kind, record.Transcript)} {record.At}")
+        + (record.NotSharedWith is { } gone ? $" (not shared with: {gone})" : "");
 
     /// <summary>A summary being drafted gets the shared: entries of the transcripts already posted.</summary>
     public static string CarryInto(Config config, string summary, IEnumerable<string> relTranscripts)
@@ -745,8 +779,9 @@ public static partial class Share
                 Raise(config, host, log, FailedType, rel, title, "transcript", [$"teams-post exited {done.ExitCode}: {Tail(done)}"]);
                 continue;
             }
-            Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log, edited, "auto");
-            log($"{rel}: transcript posted to the meeting's chat ({rule.Why})");
+            var gone = NotSharedWith(done.StandardOutput);
+            Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log, edited, "auto", gone);
+            log($"{rel}: transcript posted to the meeting's chat ({rule.Why})" + (gone is null ? "" : $"; not shared with: {gone}"));
         }
     }
 
@@ -801,15 +836,16 @@ public static partial class Share
     /// <summary>Records a post: in the state file, and in the summary's frontmatter if the summary exists. Returns the
     /// summary it was recorded in, or null if there's none yet (a draft written later carries it in).</summary>
     private static string? Recorded(Config config, string transcript, string rel, string kind, string chat, DateTime at, Action<string> log,
-        bool edited, string by)
+        bool edited, string by, string? notSharedWith = null)
     {
         var stamp = at.ToString("yyyy-MM-dd HH:mm", En);
-        AddState(config, new SharedRecord(rel, kind, chat, stamp) { To = MeetingChat, Edited = edited, By = by });
+        var record = new SharedRecord(rel, kind, chat, stamp) { To = MeetingChat, Edited = edited, By = by, NotSharedWith = notSharedWith };
+        AddState(config, record);
         var summary = Draft.SummaryPath(config, transcript);
         if (!File.Exists(summary))
             return null;
         var text = PyStr.ReadText(summary);
-        var entry = $"{Label(kind, rel)} {stamp}";
+        var entry = EntryFor(record);
         var updated = WithShared(text, entry);
         if (updated != text.Replace("\r\n", "\n"))
         {
@@ -944,13 +980,16 @@ public static partial class Share
         }
 
         var now = host.Now();
-        var entry = $"{Label("transcript", rel)} {now.ToString("yyyy-MM-dd HH:mm", En)}";
+        var gone = NotSharedWith(done.StandardOutput);
+        var entry = EntryFor(new SharedRecord(rel, "transcript", "", now.ToString("yyyy-MM-dd HH:mm", En)) { NotSharedWith = gone });
         var recordedIn = Recorded(config, file, rel, "transcript", check.Found!.ChatId!, now, log, edited,
-            matched is { Transcript: ShareMode.Ask } ? "ask" : "request");
+            matched is { Transcript: ShareMode.Ask } ? "ask" : "request", gone);
         output.WriteLine(recordedIn is null
             ? $"Recorded in share_state ({entry}); the summary, when it's drafted, carries it in."
             : $"Recorded in share_state and in {config.Relative(recordedIn)}: shared: {entry}");
-        log($"{rel}: transcript posted to the meeting's chat on request ({rule.Why})");
+        if (gone is not null)
+            output.WriteLine($"Not shared with: {gone}. teams-post left them out of the file's sharing; they can't open it.");
+        log($"{rel}: transcript posted to the meeting's chat on request ({rule.Why})" + (gone is null ? "" : $"; not shared with: {gone}"));
         return 0;
     }
 

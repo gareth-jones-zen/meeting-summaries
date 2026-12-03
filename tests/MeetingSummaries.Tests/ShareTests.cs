@@ -185,6 +185,44 @@ public sealed class ShareTests : IDisposable
         Assert.Single(ws.ToolRuns);
     }
 
+    /// <summary>teams-post 0.8.0's output when a chat member's account is gone (a leaver).</summary>
+    private const string Leaver = "Uploaded Weekly sync 2026-11-12 transcript.md and shared it with 1 person; not shared with: Lee Leaver (account not found).\n"
+                                  + "Sent 1763370000001 at 2026-11-12T09:30:00Z.\nRead back OK.\n";
+
+    [Fact]
+    public void Someone_teams_post_couldnt_share_the_transcript_with_is_logged_and_recorded()
+    {
+        // 1.8.4: teams-post leaves out a chat member whose account wasn't found, and says so; the hook passes it on.
+        ws.ToolOutput = Leaver;
+        Assert.Equal(0, Hook());
+        var record = Assert.Single(Share.LoadState(ws.Config));
+        Assert.Equal("Lee Leaver (account not found)", record.NotSharedWith);
+        Assert.Contains("not_shared_with", File.ReadAllText(ws.Config.Sharing.StateFile));
+        Assert.Contains("transcript posted to the meeting's chat (", File.ReadAllText(Path.Combine(ws.Dir, "log.txt")));
+        Assert.Contains("; not shared with: Lee Leaver (account not found)", File.ReadAllText(Path.Combine(ws.Dir, "log.txt")));
+        Assert.Empty(Held());
+
+        // carried into the summary when it's drafted, and still never posted twice
+        ws.Claude = new FakeClaude(Workspace.DraftReply.Replace("../2026-11-06.md", "../2026-11-12.md"));
+        Assert.Equal("written", MeetingSummaries.Draft.WriteDraft(ws.Config, TranscriptPath, ws.Log.Add, ws.Host()));
+        Assert.Equal(["transcript 2026-11-12 09:30 (not shared with: Lee Leaver (account not found))"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+        Assert.Equal(0, Hook());
+        Assert.Single(ws.ToolRuns);
+        Assert.Equal(1, ShareTranscript("--yes").Code);
+        Assert.Single(ws.ToolRuns);
+    }
+
+    [Fact]
+    public void Teams_posts_not_shared_with_lines_are_read_once_per_person_across_files()
+    {
+        Assert.Null(Share.NotSharedWith("Uploaded a.md and shared it with 3 people.\nSent 1.\n"));
+        Assert.Null(Share.NotSharedWith(""));
+        Assert.Equal("Lee Leaver (account not found), Leaver, Sam (account not found)", Share.NotSharedWith(
+            "Uploaded a.pdf and shared it with 14 people; not shared with: Lee Leaver (account not found), Leaver, Sam (account not found).\r\n"
+            + "Uploaded a.md and shared it with 14 people; not shared with: Lee Leaver (account not found).\r\nSent 1.\r\n"));
+        Assert.Equal("Pat (x) (account not found)", Share.NotSharedWith("Uploaded a.md and shared it with 0 people; not shared with: Pat [x] (account not found).\n"));
+    }
+
     [Fact]
     public void A_transcript_posted_before_its_summary_is_carried_into_the_draft()
     {
@@ -457,6 +495,21 @@ public sealed class ShareTests : IDisposable
         Assert.Contains("On request, with the [[share]] rule that names this meeting: The team asked for the record of the weekly sync.", output);
         Assert.Contains("Note: that rule says transcript = \"off\"", output);
         Assert.Single(Share.LoadState(off.ws.Config));
+    }
+
+    [Fact]
+    public void On_request_someone_teams_post_couldnt_share_with_is_said_and_recorded_in_the_summary()
+    {
+        Workspace.Write(SummaryPath, Finalised);
+        ws.ToolOutput = Leaver;
+        var (code, output) = ShareTranscript("--yes");
+        Assert.Equal(0, code);
+        Assert.Contains("not shared with: Lee Leaver (account not found).", output);   // teams-post's own line, passed through
+        Assert.Contains("Not shared with: Lee Leaver (account not found). teams-post left them out of the file's sharing; they can't open it.", output);
+        var entry = "transcript 2026-11-12 09:30 (not shared with: Lee Leaver (account not found))";
+        Assert.Equal([entry], Share.SharedEntries(Workspace.Read(SummaryPath)));
+        Assert.Contains($"Recorded in share_state and in meetings/weekly-sync/summaries/2026-11-12.md: shared: {entry}", output);
+        Assert.Contains("; not shared with: Lee Leaver (account not found)", File.ReadAllText(Path.Combine(ws.Dir, "log.txt")));
     }
 
     [Fact]

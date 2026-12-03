@@ -493,10 +493,16 @@ public static partial class Shareable
             }
             if (!yes)
                 continue;
+            var gone = Share.NotSharedWith(done.StandardOutput);
             foreach (var p in pieces)
-                Record(config, p, new SharedRecord(p.Key, "shareable", chat, stamp) { To = name, Edited = Edited(p), By = by }, log);
+                Record(config, p, new SharedRecord(p.Key, "shareable", chat, stamp) { To = name, Edited = Edited(p), By = by, NotSharedWith = gone }, log);
             posted++;
-            output.WriteLine($"Recorded: shareable {name} {stamp}");
+            output.WriteLine($"Recorded: shareable {name} {stamp}" + (gone is null ? "" : $" (not shared with: {gone})"));
+            if (gone is not null)
+            {
+                output.WriteLine($"Not shared with: {gone}. teams-post left them out of the files' sharing; they can't open them.");
+                log($"shareable to {name}: not shared with: {gone}");
+            }
         }
 
         if (copy is not null)
