@@ -384,7 +384,7 @@ public class PathTests
     [Fact]
     public void Resolve_gives_the_case_on_disk()
     {
-        var dir = Directory.CreateTempSubdirectory("Ms-Case-").FullName;
+        var dir = TestTemp.NewFolder("Ms-Case");
         try
         {
             Directory.CreateDirectory(Path.Combine(dir, "Meetings"));
@@ -394,7 +394,7 @@ public class PathTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TestTemp.Delete(dir);
         }
     }
 

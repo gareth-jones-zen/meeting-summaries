@@ -21,7 +21,7 @@ public sealed class ReviewTests
     public void The_items_are_the_python_hooks(string name)
     {
         var golden = Golden().Single(g => (string)g!["name"]! == name)!;
-        var queue = Path.Combine(Path.GetTempPath(), $"ms-review-{Guid.NewGuid():N}", "pending.json");
+        var queue = Path.Combine(TestTemp.NewFolder("ms-review"), "pending.json");
         using var ws = new Workspace(Settings(queue));
         try
         {
@@ -35,14 +35,14 @@ public sealed class ReviewTests
         }
         finally
         {
-            Directory.Delete(Path.GetDirectoryName(queue)!, true);
+            TestTemp.Delete(Path.GetDirectoryName(queue)!);
         }
     }
 
     [Fact]
     public void A_draft_is_noted_against_its_transcripts_item_and_a_draft_written_elsewhere_isnt()
     {
-        var queue = Path.Combine(Path.GetTempPath(), $"ms-review-{Guid.NewGuid():N}", "pending.json");
+        var queue = Path.Combine(TestTemp.NewFolder("ms-review"), "pending.json");
         using var ws = new Workspace(Settings(queue));
         try
         {
@@ -59,7 +59,7 @@ public sealed class ReviewTests
         }
         finally
         {
-            Directory.Delete(Path.GetDirectoryName(queue)!, true);
+            TestTemp.Delete(Path.GetDirectoryName(queue)!);
         }
     }
 
@@ -76,7 +76,7 @@ public sealed class ReviewTests
     [Fact]
     public void A_queue_that_cant_be_written_is_logged_and_the_draft_goes_on()
     {
-        var queue = Path.Combine(Path.GetTempPath(), $"ms-review-{Guid.NewGuid():N}", "pending.json");
+        var queue = Path.Combine(TestTemp.NewFolder("ms-review"), "pending.json");
         using var ws = new Workspace(Settings(queue));
         try
         {
@@ -87,7 +87,7 @@ public sealed class ReviewTests
         }
         finally
         {
-            Directory.Delete(Path.GetDirectoryName(queue)!, true);
+            TestTemp.Delete(Path.GetDirectoryName(queue)!);
         }
     }
 
@@ -97,4 +97,15 @@ public sealed class ReviewTests
     [InlineData("\nreview = 1\n", "review must be a [review] table")]
     public void Bad_settings_are_refused(string toml, string message) =>
         Assert.Contains(message, Assert.Throws<ConfigError>(() => new Workspace(toml)).Message);
+
+    /// <summary>A workspace whose settings are refused leaves no folder: its constructor throws, so nothing would ever
+    /// dispose it (three folders a run were left in %TEMP% by Bad_settings_are_refused, 17 Nov to 3 Dec 2026).</summary>
+    [Fact]
+    public void A_workspace_that_cant_be_built_leaves_no_folder()
+    {
+        Assert.SkipWhen(TestTemp.Keep, $"{TestTemp.KeepVariable}=1 keeps every folder.");
+        var dir = Path.Combine(TestTemp.RunFolder, "ws-refused-" + Guid.NewGuid().ToString("N"));
+        Assert.Throws<ConfigError>(() => new Workspace("\nreview = 1\n", dir));
+        Assert.False(Directory.Exists(dir), dir + " is still there.");
+    }
 }

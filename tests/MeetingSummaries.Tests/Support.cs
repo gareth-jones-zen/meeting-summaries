@@ -54,7 +54,8 @@ public sealed class Workspace : IDisposable
 
     public const string LedgerText = "# Review ledger\n\n## Open\n\n- 2026-11-01 \u00b7 [x](x) \u00b7 an older question\n\n## Settled\n\n- leave: 16-31 Dec\n";
 
-    public string Dir { get; } = PyPath.Resolve(Path.Combine(Path.GetTempPath(), "meeting-summaries-tests-" + Guid.NewGuid().ToString("N")));
+    /// <summary>The workspace's folder, in the test run's folder (TestTemp): gone with the run whatever happens here.</summary>
+    public string Dir { get; }
     public string Work => Path.Combine(Dir, "work");
     public string TranscriptPath => Path.Combine(Work, "meetings", "alex", "2026-11-06.md");
     public string SummaryPath => Path.Combine(Work, "meetings", "alex", "summaries", "2026-11-06.md");
@@ -87,17 +88,29 @@ public sealed class Workspace : IDisposable
     /// <summary>The seat's queue task, which `autostart` changes through the library's HeadlessCli.</summary>
     public FakeTask QueueTask { get; } = new() { Name = "claude-headless run-queue" };
 
-    public Workspace(string extraSettings = "")
+    /// <summary>A workspace whose settings are refused throws ConfigError, and a constructor that throws gives nobody an
+    /// object to dispose: so it deletes its own folder before the exception leaves. dir: a folder that doesn't exist
+    /// yet, for a test that checks what's left (else a new one from TestTemp).</summary>
+    public Workspace(string extraSettings = "", string? dir = null)
     {
-        Directory.CreateDirectory(Path.Combine(Work, "meetings", "alex"));
-        Write(TranscriptPath, Transcript);
-        Write(Ledger, LedgerText);
-        Write(Path.Combine(Dir, "style.md"), "- British English.");
-        Write(Path.Combine(Dir, "config.toml"),
-            "workspace = \"work\"\nowner = \"Owner\"\nstyle = \"style.md\"\nledger = \"ledger.md\"\n" +
-            "include = [\"meetings/**\"]\nexclude = [\"**/private/**\"]\nlog_file = \"log.txt\"\n" + extraSettings);
-        Config = Config.Load(Path.Combine(Dir, "config.toml"));
-        Queue = new JobQueue(Path.Combine(Dir, "queue"));
+        Dir = PyPath.Resolve(dir ?? TestTemp.NewFolder("ws"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(Work, "meetings", "alex"));
+            Write(TranscriptPath, Transcript);
+            Write(Ledger, LedgerText);
+            Write(Path.Combine(Dir, "style.md"), "- British English.");
+            Write(Path.Combine(Dir, "config.toml"),
+                "workspace = \"work\"\nowner = \"Owner\"\nstyle = \"style.md\"\nledger = \"ledger.md\"\n" +
+                "include = [\"meetings/**\"]\nexclude = [\"**/private/**\"]\nlog_file = \"log.txt\"\n" + extraSettings);
+            Config = Config.Load(Path.Combine(Dir, "config.toml"));
+            Queue = new JobQueue(Path.Combine(Dir, "queue"));
+        }
+        catch
+        {
+            TestTemp.Delete(Dir);
+            throw;
+        }
     }
 
     public static void Write(string path, string text)
@@ -151,16 +164,7 @@ public sealed class Workspace : IDisposable
     public string Draft(string? transcript = null, string? output = null) =>
         MeetingSummaries.Draft.WriteDraft(Config, transcript ?? TranscriptPath, Log.Add, Host(), output);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(Dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(Dir);
 }
 
 /// <summary>Claude, faked: never run for real in a test.</summary>

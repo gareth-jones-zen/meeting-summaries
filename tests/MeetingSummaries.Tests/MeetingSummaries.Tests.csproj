@@ -10,6 +10,8 @@
     <Using Include="Xunit" />
     <!-- The EA's summary-drafted.py hook run on synthetic cases: what [review] has to do the same. -->
     <None Include="Golden\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The tools' shared test temp space: one folder per run under %TEMP%\tool-tests\, removed at the end. -->
+    <Compile Include="$(BackgroundToolsLib)tests\Shared\TestTemp.cs" Link="TestTemp.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\MeetingSummaries\MeetingSummaries.csproj" />
