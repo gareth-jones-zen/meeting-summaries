@@ -183,7 +183,8 @@ public static class ShareChecks
     }
 
     /// <summary>The summaries in the workspace: every file in a folder named for summaries, outside hidden folders,
-    /// team/ and me/ (personnel records, never shared) and the shareable folder; OneDrive's online-only files skipped,
+    /// team/ and me/ (personnel records, never shared) and the shareable folder (shareable and, from 1.9.0, attendee
+    /// versions, mirroring the summaries' paths); OneDrive's online-only files skipped,
     /// so a pass never starts a download.</summary>
     public static IEnumerable<string> Summaries(Config config)
     {
@@ -266,12 +267,12 @@ public static class ShareChecks
         }
         if (rule.Summary == ShareMode.Ask)
         {
-            Share.WriteMessage(config, plan.Message, plan.Attendee);
+            Share.WriteAttendee(config, plan, log);
             extra["preview"] = PyStr.ReadText(plan.Message);
             Share.Raise(config, host, log, Share.AskType, rel, $"{title}: attendee version ready to post", "summary", [], extra);
             return "asked";
         }
-        var (argv, edited) = Share.SummaryPost(config, plan, yes: true);
+        var (argv, edited) = Share.SummaryPost(config, plan, yes: true, log);
         Completed done;
         try
         {

@@ -109,6 +109,9 @@ public sealed class ShareTests : IDisposable
     private string SummaryPath => Path.Combine(ws.Work, "meetings", "weekly-sync", "summaries", "2026-11-12.md");
     private string MessagePath(string kind) => Path.Combine(ws.Dir, "share", $"weekly-sync-2026-11-12-{kind}.md");
 
+    /// <summary>1.9.0: the attendee version, in the workspace beside where the summary's shareable version goes.</summary>
+    private string AttendeePath => Path.Combine(ws.Work, "comms", "shares", "meetings", "weekly-sync", "summaries", "2026-11-12-attendee.md");
+
     private static MeetingInfo Meeting(string? chat = Chat, params string[] others) =>
         new("Weekly sync", new DateTimeOffset(2026, 11, 12, 9, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 12, 9, 30, 0, TimeSpan.Zero),
             new Attendee("Alex Smith", "alex.smith@example.com"),
@@ -372,9 +375,10 @@ public sealed class ShareTests : IDisposable
         var (code, output) = ShareSummary();
         Assert.Equal(0, code);
         var (argv, _) = Assert.Single(ws.ToolRuns);
-        Assert.Equal(["C:/tools/teams-post.exe", "--config", "teams-post.toml", "post", "--chat", Chat, MessagePath("summary")], argv);
+        Assert.Equal(["C:/tools/teams-post.exe", "--config", "teams-post.toml", "post", "--chat", Chat, AttendeePath], argv);
         Assert.Contains("Opted in: The team asked for the record of the weekly sync.", output);
-        Assert.StartsWith("## Purpose", Workspace.Read(MessagePath("summary")));
+        Assert.StartsWith("## Purpose", Workspace.Read(AttendeePath));
+        Assert.False(File.Exists(MessagePath("summary")));
         Assert.Empty(Share.SharedEntries(Workspace.Read(SummaryPath)));
 
         (code, output) = ShareSummary("--yes");

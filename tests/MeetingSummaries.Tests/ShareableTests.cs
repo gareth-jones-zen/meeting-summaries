@@ -726,4 +726,220 @@ public sealed class ShareableTests : IDisposable
         Assert.Empty(ws.Meetings.Asked);
         Assert.False(File.Exists(ws.Config.Sharing.ChecksFile));
     }
+
+    // ---------------------------------------------------------------- 1.9.0: the attendee version in the workspace, committed as drafted
+
+    private static string Clean => Finalised.Replace("data-sensitivity: Commercial. Keep it out of chats.\n", "");
+
+    private static string AttendeePath(Workspace ws) =>
+        Path.Combine(ws.Work, "comms", "shares", "meetings", "weekly-sync", "summaries", "2026-11-12-attendee.md");
+
+    private static string LegacyPath(Workspace ws) => Path.Combine(ws.Dir, "share", "weekly-sync-2026-11-12-summary.md");
+
+    /// <summary>git, run for real in the test's workspace; its output, after checking it worked.</summary>
+    private static string Git(Workspace ws, params string[] args)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo("git")
+        {
+            WorkingDirectory = ws.Work, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+        };
+        foreach (var arg in args)
+            start.ArgumentList.Add(arg);
+        using var git = System.Diagnostics.Process.Start(start)!;
+        var output = git.StandardOutput.ReadToEndAsync();
+        var error = git.StandardError.ReadToEnd();
+        git.WaitForExit();
+        Assert.True(git.ExitCode == 0, $"git {string.Join(' ', args)}: {error}");
+        return output.Result.Replace("\r\n", "\n");
+    }
+
+    /// <summary>A workspace that is a git repository with everything in it committed, and [git] in the settings.</summary>
+    private Workspace MakeRepo(string rule, string git = "repo = \"work\"\ntrailers = [\"Co-Authored-By: Test <test@example.com>\"]\n")
+    {
+        var ws = Make(rule + "\n[git]\n" + git);
+        Git(ws, "init", "-q", "-b", "main");
+        Git(ws, "config", "user.name", "Test");
+        Git(ws, "config", "user.email", "test@example.com");
+        Git(ws, "config", "commit.gpgsign", "false");
+        Git(ws, "add", "-A");
+        Git(ws, "commit", "-q", "-m", "Start");
+        return ws;
+    }
+
+    [Fact]
+    public void The_attendee_version_is_written_into_the_workspace_beside_the_shareable_one_and_the_item_points_there()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Clean);
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        var item = Assert.Single(Items(ws, Share.AskType));
+        Assert.Equal(AttendeePath(ws), (string?)item["message"]);
+        var written = Workspace.Read(AttendeePath(ws));
+        Assert.Equal(Share.AttendeeVersion(Clean, false, "Weekly sync", new DateOnly(2026, 11, 12), "Alex"), written);
+        Assert.Equal(written, (string?)item["preview"]);
+        Assert.False(File.Exists(LegacyPath(ws)));
+        Assert.Equal(Path.Combine(ws.Work, "comms", "shares", "meetings", "weekly-sync", "summaries"), Path.GetDirectoryName(Shareable.PathFor(ws.Config, Summary(ws))));
+
+        // It isn't taken for a summary: shareable_folder is left out of the check.
+        Assert.DoesNotContain(AttendeePath(ws), ShareChecks.Summaries(ws.Config));
+        Assert.Equal([Summary(ws)], ShareChecks.Summaries(ws.Config));
+
+        // Posted from there, as it is, and not counted as edited.
+        Assert.Equal(0, Run(ws, "share", "summary", Summary(ws), "--yes").Code);
+        Assert.Equal(AttendeePath(ws), Assert.Single(Posts(ws))[6]);
+        Assert.Equal(written, Workspace.Read(AttendeePath(ws)));
+        Assert.Equal(false, Assert.Single(Share.LoadState(ws.Config)).Edited);
+
+        // Corrected later from the same file.
+        var (code, output) = Run(ws, "share", "summary", Summary(ws), "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains($"teams-post edit \"{AttendeePath(ws)}\"", output);
+    }
+
+    [Fact]
+    public void On_auto_the_attendee_version_posted_is_the_one_in_the_workspace()
+    {
+        var ws = Make(Rule("summary = \"auto\""));
+        Workspace.Write(Summary(ws), Clean);
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        Assert.Equal(AttendeePath(ws), Assert.Single(Posts(ws))[6]);
+        Assert.StartsWith("## Purpose", Workspace.Read(AttendeePath(ws)));
+    }
+
+    [Fact]
+    public void A_held_attendee_version_isnt_written_into_the_workspace()
+    {
+        var ws = Make(Rule("summary = \"auto\""));
+        Workspace.Write(Summary(ws), Finalised);   // its data-sensitivity line keeps it out of chats
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        var item = Assert.Single(Items(ws, Share.AskType));
+        Assert.Equal("Weekly sync 12 Nov: attendee version held", (string?)item["title"]);
+        Assert.Equal(LegacyPath(ws), (string?)item["message"]);
+        Assert.False(File.Exists(AttendeePath(ws)));
+        Assert.False(File.Exists(LegacyPath(ws)));
+
+        var (code, _) = Run(ws, "share", "summary", Summary(ws), "--yes");
+        Assert.Equal(1, code);
+        Assert.False(File.Exists(AttendeePath(ws)));
+        Assert.False(Directory.Exists(Path.Combine(ws.Work, "comms")));
+    }
+
+    [Fact]
+    public void An_edited_attendee_version_is_never_overwritten_and_an_unedited_one_follows_the_summary()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Clean);
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+
+        // Unedited, it follows a change to the summary.
+        Workspace.Write(Summary(ws), Clean.Replace("- Who signs off the comms?", "- Who signs off the comms, and when?"));
+        Assert.Equal(0, Run(ws, "share", "summary", Summary(ws)).Code);
+        Assert.Contains("and when?", Workspace.Read(AttendeePath(ws)));
+
+        // Edited, it's kept as the owner left it, whatever the summary says, and posted as edited.
+        File.AppendAllText(AttendeePath(ws), "\nThanks all.\n");
+        var edited = Workspace.Read(AttendeePath(ws));
+        Workspace.Write(Summary(ws), Clean.Replace("- Who signs off the comms?", "- Who signs off?"));
+        var (code, output) = Run(ws, "share", "summary", Summary(ws), "--yes");
+        Assert.Equal(0, code);
+        Assert.Contains("as you edited it", output);
+        Assert.Equal(edited, Workspace.Read(AttendeePath(ws)));
+        Assert.Equal(true, Assert.Single(Share.LoadState(ws.Config)).Edited);
+    }
+
+    [Fact]
+    public void An_attendee_file_the_tool_didnt_write_isnt_overwritten()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Clean);
+        Workspace.Write(AttendeePath(ws), "Written by hand.\n");
+        var (code, output) = Run(ws, "share", "summary", Summary(ws));
+        Assert.Equal(0, code);
+        Assert.Contains("as you edited it", output);
+        Assert.Equal("Written by hand.\n", Workspace.Read(AttendeePath(ws)));
+    }
+
+    [Fact]
+    public void Each_version_is_committed_alone_as_drafted_so_the_owners_edit_is_a_diff()
+    {
+        var ws = MakeRepo(Rule("summary = \"ask\"\nshareable = \"ask\"\nshareable_to = [\"leadership\"]"));
+        Workspace.Write(Summary(ws), Clean);   // the summary itself is left for the session to commit
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        Assert.Single(Items(ws, Share.AskType));
+
+        Assert.Equal("Attendee version drafted: Weekly sync 2026-11-12\n", Git(ws, "log", "-1", "--format=%s"));
+        Assert.Equal("Written automatically by meeting-summaries (config.toml).\n\nCo-Authored-By: Test <test@example.com>",
+            Git(ws, "log", "-1", "--format=%b").TrimEnd());
+        Assert.Equal("comms/shares/meetings/weekly-sync/summaries/2026-11-12-attendee.md\n", Git(ws, "show", "--name-only", "--format=", "HEAD"));
+        Assert.Contains("?? meetings/", Git(ws, "status", "--porcelain"));
+
+        // The shareable version's draft, the same.
+        Assert.Equal(0, Run(ws, "shareable", Summary(ws), "--raise").Code);
+        Assert.Equal("Shareable version drafted: Weekly sync 2026-11-12\n", Git(ws, "log", "-1", "--format=%s"));
+        Assert.Equal("comms/shares/meetings/weekly-sync/summaries/2026-11-12.md\n", Git(ws, "show", "--name-only", "--format=", "HEAD"));
+
+        // The owner's edit is the diff against the draft.
+        File.AppendAllText(AttendeePath(ws), "\nThanks all.\n");
+        Assert.Contains("+Thanks all.", Git(ws, "diff", "--", "comms/shares/meetings/weekly-sync/summaries/2026-11-12-attendee.md"));
+
+        // Kept as edited, nothing committed over it.
+        var head = Git(ws, "rev-parse", "HEAD");
+        Assert.Equal(0, Run(ws, "share", "summary", Summary(ws), "--yes").Code);
+        Assert.Equal(head, Git(ws, "rev-parse", "HEAD"));
+    }
+
+    [Fact]
+    public void Nothing_is_committed_with_commit_false_or_outside_a_repository()
+    {
+        var off = MakeRepo(Rule("summary = \"ask\""), git: "repo = \"work\"\ncommit = false\n");
+        Workspace.Write(Summary(off), Clean);
+        Assert.Equal(0, Run(off, "check-shares").Code);
+        Assert.True(File.Exists(AttendeePath(off)));
+        Assert.Equal("Start\n", Git(off, "log", "-1", "--format=%s"));
+
+        var plain = Make(Rule("summary = \"ask\"") + "\n[git]\nrepo = \"work\"\n");
+        Workspace.Write(Summary(plain), Clean);
+        Assert.Equal(0, Run(plain, "check-shares").Code);
+        Assert.True(File.Exists(AttendeePath(plain)));
+        Assert.Single(Items(plain, Share.AskType));
+        Assert.Contains(plain.Log.Concat(File.ReadAllLines(plain.Config.LogFile)), l => l.Contains("git: not committing", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void An_attendee_version_posted_from_share_folder_before_1_9_0_isnt_posted_again_and_is_corrected_there()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Clean.Replace("transcript: ../2026-11-12.md\n", "transcript: ../2026-11-12.md\nshared: [summary 2026-11-10 16:05]\n"));
+        Workspace.Write(LegacyPath(ws), "## Purpose\n\nAs posted.\n");
+        Share.AddState(ws.Config, new SharedRecord("meetings/weekly-sync/2026-11-12.md", "summary", Chat, "2026-11-10 16:05") { To = "meeting", Edited = false, By = "ask" });
+
+        var (code, output) = Run(ws, "share", "summary", Summary(ws), "--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted (summary 2026-11-10 16:05)", output);
+        Assert.Contains($"teams-post edit \"{LegacyPath(ws)}\"", output);
+        Assert.Empty(Posts(ws));
+        Assert.False(File.Exists(AttendeePath(ws)));
+
+        Assert.Equal(0, Run(ws, "check-shares").Code);
+        Assert.Empty(Items(ws, Share.AskType));
+        Assert.Empty(Posts(ws));
+        Assert.False(File.Exists(AttendeePath(ws)));
+    }
+
+    [Fact]
+    public void An_attendee_version_raised_before_1_9_0_and_not_posted_goes_from_share_folder_as_edited()
+    {
+        var ws = Make(Rule("summary = \"ask\""));
+        Workspace.Write(Summary(ws), Clean);
+        var plan = Share.PlanSummary(ws.Config, Share.ReadSummary(Summary(ws)), ws.Log.Add, ws.Host());
+        Share.WriteMessage(ws.Config, LegacyPath(ws), plan.Attendee);   // as 1.8 wrote it
+        File.AppendAllText(LegacyPath(ws), "\nThanks all.\n");
+
+        var (code, _) = Run(ws, "share", "summary", Summary(ws), "--yes");
+        Assert.Equal(0, code);
+        Assert.Equal(LegacyPath(ws), Assert.Single(Posts(ws))[6]);
+        Assert.EndsWith("Thanks all.\n", Workspace.Read(LegacyPath(ws)));
+        Assert.False(File.Exists(AttendeePath(ws)));
+        Assert.Equal(true, Assert.Single(Share.LoadState(ws.Config)).Edited);
+    }
 }

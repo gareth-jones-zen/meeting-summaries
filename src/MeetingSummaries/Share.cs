@@ -644,8 +644,66 @@ public static partial class Share
         return text.ToString().Trim().TrimEnd('.');
     }
 
+    /// <summary>A message file in share_folder: a transcript's one line, a shareable version's message, and an attendee
+    /// version written before 1.9.0.</summary>
     internal static string MessageFile(Config config, string transcript, string kind) =>
         Path.Combine(config.Sharing.Folder, SafeName($"{SeriesOf(transcript)}-{Paths.Stem(transcript)}-{kind}.md"));
+
+    /// <summary>Where a summary's attendee version is written (1.9.0): beside its shareable version, under
+    /// shareable_folder mirroring the summary's path, as "&lt;summary's name&gt;-attendee.md". Null for a summary outside
+    /// the workspace.</summary>
+    public static string? AttendeePath(Config config, string summaryPath) =>
+        Paths.RelativeTo(PyPath.Resolve(summaryPath), config.Workspace) is { } rel and not "."
+            ? Path.Combine(config.Sharing.ShareableFolder, Paths.Parent(rel).Replace('/', Path.DirectorySeparatorChar),
+                Paths.Stem(rel) + "-attendee.md")
+            : null;
+
+    /// <summary>Whether a file is in the workspace's shareable_folder (an attendee version from 1.9.0), not share_folder.</summary>
+    private static bool InShares(Config config, string path) =>
+        Paths.RelativeTo(PyPath.Resolve(path), PyPath.Pure(config.Sharing.ShareableFolder)) is { } rel and not ".";
+
+    /// <summary>The attendee version's message file written for a preview or a post, and whether the owner edited it
+    /// first. One in share_folder (written before 1.9.0) is WriteMessage's. In the workspace it's never overwritten once
+    /// it differs from both what the tool wrote last (its fingerprint in the checks state) and what it would write now:
+    /// it's kept as the owner left it, and counts as edited. Each write is committed alone ([git]), as drafted.</summary>
+    internal static bool WriteAttendee(Config config, SummaryPlan plan, Action<string> log)
+    {
+        var path = plan.Message;
+        if (!InShares(config, path))
+            return WriteMessage(config, path, plan.Attendee);
+        if (File.Exists(path))
+        {
+            var now = ShareChecks.Fingerprint(PyStr.ReadText(path));
+            var mine = now == ShareChecks.Fingerprint(plan.Attendee)
+                       || (ShareChecks.Load(config).Previews.TryGetValue(path, out var written) && now == written);
+            if (!mine)
+                return true;
+        }
+        Directory.CreateDirectory(Paths.Parent(path));
+        PyStr.WriteText(path, plan.Attendee);
+        ShareChecks.Update(config, s => s.Previews[path] = ShareChecks.Fingerprint(plan.Attendee));
+        CommitDrafted(config, path, $"Attendee version drafted: {plan.MeetingTitle} {plan.Date.ToString("yyyy-MM-dd", En)}", log);
+        return false;
+    }
+
+    /// <summary>A version just written into the workspace, committed alone as drafted ([git]; 1.9.0), so what the owner
+    /// changes before it's posted shows as a diff against it. Nothing without [git] or with commit = false; a workspace
+    /// that isn't a repository is the library's one log line a process. A failure is logged, never thrown.</summary>
+    internal static void CommitDrafted(Config config, string path, string subject, Action<string> log)
+    {
+        if (config.Git is not { Commit: true } git)
+            return;
+        try
+        {
+            var settings = Paths.RelativeTo(config.Path, git.Repo) ?? Paths.Name(config.Path);
+            var message = RepoCommit.Committer.Message(subject, $"Written automatically by meeting-summaries ({settings}).", git.Trailers);
+            git.Open(line => log("  " + line)).Commit(message, [path], push: git.Push);   // its failures are its log lines
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            log($"  git: commit failed: {error.Message}");
+        }
+    }
 
     private static IMeetingFinder? Finder(Config config, SummariesHost host, Action<string> log)
     {
@@ -1064,7 +1122,12 @@ public static partial class Share
         var title = info.Title;
         var candidates = RulesFor(config, info, r => r.Summary != ShareMode.Off);
         var notOptedIn = $"Not opted in: no [[share]] rule with summary = \"ask\" or \"auto\" matches \"{title ?? Paths.Stem(info.Path)}\" (series {info.Series}). Nothing to post.";
-        var message = MessageFile(config, info.Transcript, "summary");
+        // 1.9.0: the attendee version is written into the workspace (AttendeePath). One written to share_folder before
+        // then (posted, or raised and not posted yet) stays the message file, so teams-post edit and an edit made there
+        // still work. A held version isn't written into the workspace: its item names share_folder, as before.
+        var legacy = MessageFile(config, info.Transcript, "summary");
+        var drafted = AttendeePath(config, info.Path);
+        var message = drafted is null || (!File.Exists(drafted) && File.Exists(legacy)) ? legacy : drafted;
         var date = info.Date ?? DateOnly.FromDateTime(host.Today());
         SummaryPlan Plan(ShareRule? rule = null, string? why = null, string? posted = null, bool one = false, MeetingInfo? found = null,
             string attendee = "", List<string>? reasons = null, bool failed = false) =>
@@ -1082,14 +1145,15 @@ public static partial class Share
         var rels = info.Transcripts.Where(File.Exists).Select(config.Relative).Append(config.Relative(info.Path)).ToList();
         var attendee = AttendeeVersion(info.Text, rule.KeyPoints, found?.Subject ?? title ?? Paths.Stem(info.Path), date, config.Sharing.Name ?? config.Owner);
         var reasons = HardStops(config, rule, rels, attendee, info.Meeting, found, info.Text);
-        return Plan(rule, found: found, attendee: attendee, reasons: reasons, failed: failed);
+        var plan = Plan(rule, found: found, attendee: attendee, reasons: reasons, failed: failed);
+        return reasons.Count > 0 && drafted is not null && !File.Exists(drafted) ? plan with { Message = legacy } : plan;
     }
 
     /// <summary>teams-post's command line for an attendee version (its message file written first, unless the owner
     /// edited the one they were shown), and whether it was edited.</summary>
-    internal static (List<string> Argv, bool Edited) SummaryPost(Config config, SummaryPlan plan, bool yes)
+    internal static (List<string> Argv, bool Edited) SummaryPost(Config config, SummaryPlan plan, bool yes, Action<string> log)
     {
-        var edited = WriteMessage(config, plan.Message, plan.Attendee);
+        var edited = WriteAttendee(config, plan, log);
         List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", plan.Found!.ChatId!, plan.Message];
         if (yes)
             argv.Add("--yes");
@@ -1148,7 +1212,7 @@ public static partial class Share
             return 1;
         }
 
-        var (argv, edited) = SummaryPost(config, plan, yes);
+        var (argv, edited) = SummaryPost(config, plan, yes, log);
         output.WriteLine($"Opted in: {rule.Why}");
         output.WriteLine($"The attendee version is {plan.Message}{(edited ? ", as you edited it" : "")}.");
         output.WriteLine();

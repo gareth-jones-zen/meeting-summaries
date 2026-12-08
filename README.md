@@ -53,8 +53,9 @@ tool's settings with `base = "base-config.toml"` (relative to the settings file)
 - **its other settings that this tool knows and doesn't set itself are used** (such as `model` or `owner`). This
   file's own value always wins. A base's `login_hint`, `tenant` and `msal_cache` are used to read the calendar when
   `[[share]]` rules post to meetings' chats (1.5.0; with no rule it signs in to nothing); `time_zone` is left out;
-- **a `[review]` in the base applies only if this file has that section too** (even empty), and its keys fill in the
-  ones this file leaves out: a shared queue `file` and `lock`, with `source` set here.
+- **a `[review]` or `[git]` in the base applies only if this file has that section too** (even empty), and its keys
+  fill in the ones this file leaves out: a shared queue `file` and `lock`, with `source` set here; a shared `repo`,
+  `push` and `trailers`.
 
 The loader is background-tools-lib's `PyCompat.BaseSettings`. A missing or unreadable base is a settings error.
 
@@ -79,6 +80,9 @@ settle_minutes = 5                   # optional (1.8.0; usually from the base): 
 [review]                             # optional: note each draft in a review queue (see below)
 file = "%LOCALAPPDATA%/my-tools/review.json"
 source = "transcripts"
+
+[git]                                # optional (1.9.0): commit each version drafted to share (see "Kept and committed")
+repo = "."                           # the repository's top (relative to this file); push = true, trailers, commit = false
 ```
 
 **`style` is where your own rules go**: what stays out of a summary (health, family, small talk),
@@ -192,7 +196,7 @@ never_terms = ['\bproject\s+x\b']     # regular expressions (case ignored): anyt
 org_domains = ["example.com"]         # an attendee at any other domain is external
 share_name = "Alex"                   # the summary's footer (default: owner)
 share_state = "..."                   # optional: what was posted (default %LOCALAPPDATA%\meeting-summaries\shared.json)
-share_folder = "..."                  # optional: the message files posted (default %LOCALAPPDATA%\meeting-summaries\share)
+share_folder = "..."                  # optional: transcripts' and shareable versions' messages (default %LOCALAPPDATA%\meeting-summaries\share)
 graph_scopes = ["Calendars.Read", "Chat.Read"]   # what the calendar is read with (the defaults); a base gives the sign-in
 
 [[share]]
@@ -249,7 +253,8 @@ other reason, it's a **`share/failed`** item and a notification. A held summary 
   shareable version: in its output and log, in `share_state` (`not_shared_with`), and on the `shared:` entry, as
   `transcript 2026-11-12 09:42 (not shared with: Lee Leaver (account not found))`.
 - **A transcript is posted once**: the state says it was. **A summary is posted once**: its frontmatter says it was,
-  and `share summary` says how to correct it instead (`teams-post edit` on its message file in `share_folder`).
+  and `share summary` says how to correct it instead (`teams-post edit` on its message file: the attendee version in
+  `shareable_folder`, or in `share_folder` for one posted before 1.9.0).
   teams-post also refuses a file twice in a chat.
 
 ```
@@ -317,7 +322,7 @@ is `"off"`. Nothing changes until you change a value.
 ```toml
 pdf = ['%LOCALAPPDATA%/Programs/doc-filer/doc-filer.exe', 'pdf']   # markdown to PDF, for the shareable version's PDF
 share_style = "share-style.md"         # your rules for what a shareable version keeps and leaves out (beside this file)
-shareable_folder = "comms/shares"      # where shareable versions go, mirroring each summary's path and name (the default)
+shareable_folder = "comms/shares"      # where shareable and attendee versions go, mirroring each summary's path (the default)
 shareable_message = "Hi all, a summary of {title} ({day}), with a TL;DR at the top; PDF and Markdown attached."   # the default
 
 [[share]]
@@ -394,7 +399,7 @@ meeting-summaries shareable meetings/ad-hoc/summaries/2026-11-30-MCP.md --raise 
 - **Written to `shareable_folder` + the summary's path**: `# [DRAFT] <title>`, an italic line (the date, who was there
   with their roles), `## TL;DR` (about 100 words), `## Key points` (6 to 8 one-line bullets, the last "Next"), then
   `## In more detail` ("Where we landed", "Next steps", "Open questions"). No frontmatter, owner questions or transcript
-  notes. **Never overwritten**: move it aside to draft again.
+  notes. **Never overwritten**: move it aside to draft again. With `[git]`, committed as drafted (1.9.0, below).
 - **What it left out and why** (with the rule applied), the quote check and any `never_terms` match go in the output
   and the item (`left_out`, `check`, `to`, `copy_to`, `command`), **never in the file**.
 - **On `"auto"`**, a draft whose quotes all match and with no need-to-know term has `[DRAFT]` taken off and is posted;
@@ -428,6 +433,28 @@ meeting-summaries share shareable <file>... --yes               # posts, copies 
   `shared: [transcript 2026-12-01 10:02, shareable meeting 2026-12-01 14:34, shareable leadership 2026-12-01 14:34, shareable copy 2026-12-01 14:34]`.
   **Never twice to the same chat**: a rerun posts only the missing ones.
 - With `shareable_to = []` and no copy, it says the version is kept and posted nowhere.
+
+### Kept and committed: the versions in the workspace (1.9.0)
+
+Every version drafted for a chat, apart from a transcript's one line, is kept in the workspace, so you have a copy and
+your edits can be read back:
+
+- **The attendee version** is written to `shareable_folder` beside the summary's shareable version, named for the
+  summary with `-attendee` added: `comms/shares/meetings/weekly-sync/summaries/2026-11-12-attendee.md`. That file is
+  the message: the `share/ask` item's `message`, what `share summary` previews and posts (as you left it), and what
+  `teams-post edit` corrects later. **It's never overwritten once it differs from what the tool wrote**: kept as you
+  left it, and counted as edited. Unedited, it's rewritten if the summary changes before it's posted.
+- **A version a hard stop holds isn't written there** (that folder means fit to share): its item names `share_folder`,
+  as before.
+- **With `[git]`, each attendee version and shareable draft is committed alone as it's written** ("Attendee version
+  drafted: Weekly sync 2026-11-12", "Shareable version drafted: ..."; "Written automatically by meeting-summaries" and
+  your trailers; pushed with `push = true`), so what you change before posting is the diff against that commit.
+  Nothing else is swept in; posting commits nothing (the summary's `shared:` line is left for you). Without `[git]`,
+  with `commit = false`, or in a folder that isn't a repository's top, nothing is committed.
+- **Attendee versions from before 1.9.0** stay in `share_folder`: one already posted is still never posted again (the
+  summary's `shared:` line says so) and is corrected there with `teams-post edit`; one raised and not posted yet is
+  posted from there, as you left it.
+- `check-shares` never takes these files for summaries: `shareable_folder` is left out of its search.
 
 ### Is it ready for "auto"? `share-stats`
 

@@ -29,7 +29,9 @@ public sealed class ConfigError(string message, bool missing = false) : Exceptio
 ///     [review]                          # optional: note each draft against its transcript's item in a review queue
 ///     file = "%LOCALAPPDATA%/my-tools/review.json"
 ///     source = "transcripts"
-///     dictation = ["claude", "clark"]   # optional: names an assistant is addressed by, and how transcripts
+///     [git]                             # optional (1.9.0): commit each attendee version and shareable draft as drafted
+///     repo = "."                        #   the repository's top (relative to this file); push, trailers, commit = false
+///     dictation =["claude", "clark"]   # optional: names an assistant is addressed by, and how transcripts
 ///                                       #   mishear them; lines dictated to it are put to you. [] turns it off
 ///     timeout_minutes = 30
 ///     hook_drafts = true                # optional: false, and `hook` queues no drafts (it still raises, below)
@@ -61,7 +63,7 @@ public sealed class Config
         "after_draft", "review", "dictation", "timeout_minutes", "hook_drafts", "raise_transcripts", "raise",
         "share", "never_terms", "share_name", "org_domains", "teams_post", "share_state", "share_folder",
         "login_hint", "tenant", "msal_cache", "graph_scopes",
-        "share_style", "shareable_folder", "shareable_message", "pdf", Settling.SettingName,
+        "share_style", "shareable_folder", "shareable_message", "pdf", Settling.SettingName, "git",
     ];
 
     public const string Template = """
@@ -94,6 +96,10 @@ public sealed class Config
     /// <summary>[review], or null: nothing noted. After each draft, the review queue's items for its transcripts get
     /// summary_draft.</summary>
     public ReviewQueue.ReviewSettings? Review { get; init; }
+
+    /// <summary>[git], or null: nothing committed (1.9.0). Each attendee version and shareable draft written into the
+    /// workspace is committed alone as drafted, so the owner's edits show as a diff.</summary>
+    public RepoCommit.GitSettings? Git { get; init; }
     public int TimeoutMinutes { get; init; } = 30;
 
     /// <summary>Whether `hook` queues drafts of the transcripts include wants (1.4.0: it can also only raise them).</summary>
@@ -211,6 +217,18 @@ public sealed class Config
                 throw new ConfigError(error.Message);
             }
         }
+        RepoCommit.GitSettings? git = null;
+        if (raw.TryGetValue("git", out var gitSection))
+        {
+            try
+            {
+                git = RepoCommit.GitSettings.Read(gitSection, full, value => PathValue(value, folder, env));
+            }
+            catch (FormatException error)
+            {
+                throw new ConfigError(error.Message);
+            }
+        }
         var raise = new List<RaiseRule>();
         if (raw.TryGetValue("raise", out var r))
         {
@@ -248,6 +266,7 @@ public sealed class Config
             RaiseTranscripts = List("raise_transcripts", []),
             Raise = raise,
             Review = review,
+            Git = git,
             Workspace = workspace,
             Model = Text("model", "opus"),
             Owner = owner,

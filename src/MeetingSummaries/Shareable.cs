@@ -219,6 +219,8 @@ public static partial class Shareable
         Directory.CreateDirectory(Paths.Parent(target));
         PyStr.WriteText(target, text);
         ShareChecks.Update(config, s => s.Drafts[target] = ShareChecks.Fingerprint(text));
+        Share.CommitDrafted(config, target, $"Shareable version drafted: {info.Title ?? TitleOf(text, Paths.Stem(summaryPath))}"
+                                            + (info.Date is { } drafted ? $" {drafted.ToString("yyyy-MM-dd", En)}" : ""), log);
         var targetRel = config.Relative(target);
         log($"{rel}: shareable version drafted: {targetRel} ({Py.Str(result["num_turns"])} turns; {leftOut.Count} left out; {doubts.Count} quote(s) to verify)");
 
