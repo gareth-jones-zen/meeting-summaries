@@ -223,7 +223,7 @@ public static class Cli
             log($"queued a draft: {config.Relative(transcript)}");
         }
         if (wanted.Count > 0 || host.Queue.Pending().Count > 0)
-            host.StartQueueRunner();   // in the background, so the hook returns at once; a second runner just exits
+            host.StartQueueRunner(config, log);   // in the background, so the hook returns in seconds; a second runner just exits
         return 0;
     }
 

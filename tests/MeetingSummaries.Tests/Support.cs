@@ -66,6 +66,12 @@ public sealed class Workspace : IDisposable
     public List<(string Title, IReadOnlyList<string> Lines)> Notified { get; } = [];
     public List<(IReadOnlyList<string> Argv, string Input, string Cwd)> AfterDrafts { get; } = [];
     public int QueueRunnerStarts { get; set; }
+
+    /// <summary>The queue runner, faked (1.8.6): each start's program and arguments, and what its start looked like
+    /// (running, by default).</summary>
+    public List<(string Exe, IReadOnlyList<string> Args)> RunnerStarts { get; } = [];
+    public Func<string, IReadOnlyList<string>, DetachedStart> RunnerStart { get; set; } = (_, _) => new DetachedStart(4120, null, "");
+
     public FakeClaude Claude { get; set; } = new(DraftReply);
 
     /// <summary>The calendar, faked (1.5.0): what Find returns, and each meeting asked for.</summary>
@@ -138,7 +144,12 @@ public sealed class Workspace : IDisposable
         Now = () => new DateTime(2026, 11, 12, 9, 30, 0),
         Exe = @"C:\tools\meeting-summaries.exe",
         BackgroundExe = @"C:\tools\meeting-summaries-background.exe",
-        StartQueueRunner = () => QueueRunnerStarts++,
+        StartDetached = (exe, args) =>
+        {
+            QueueRunnerStarts++;
+            RunnerStarts.Add((exe, args));
+            return RunnerStart(exe, args);
+        },
         Meetings = _ => Meetings,
         RunTool = (argv, cwd) =>
         {

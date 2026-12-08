@@ -458,6 +458,15 @@ runs Claude headless shares the same usage limit. `meeting-summaries run-queue` 
 jobs, not only drafts); `autostart on` registers a task, `claude-headless run-queue`, that does it every 15 minutes,
 unless claude-headless (or another queue runner) already has, when it says autostart is already on.
 
+**The hook and `check-shares` start a runner as they queue (1.8.6: `meeting-summaries-background --config <these
+settings> run-queue`), and return in about 2 seconds.** Until 1.8.6 the runner was started with `Process.Start`, so
+it inherited the hook's output pipes. Whatever ran the hook and read its output to the end waited for the whole queue:
+on 7 Dec 2026 doc-filer waited 4-5 minutes for a draft before it ran meeting-preps' hook, so that prep update waited
+too. It's now started with background-tools-lib's `Shell.StartDetached`, which gives it none of the hook's handles.
+It's watched for 2 seconds, and the log says how it went: `queue runner started (pid 4120)`, or, if it failed at once,
+`the queue runner exited 2 at start: <what it said>; the queue waits for claude-headless's next run (up to 15 min)`. A
+runner that can't be started at all is logged the same way. The hook still succeeds, and the draft stays queued.
+
 ## Building
 
 It's .NET 11, published as Native AOT. It needs [background-tools-lib](https://github.com/gareth-jones-zen/background-tools-lib)

@@ -178,7 +178,7 @@ public static class ShareChecks
             }
         }
         if (queued > 0)
-            host.StartQueueRunner();
+            host.StartQueueRunner(config, log);
         return 0;
     }
 

@@ -1,3 +1,5 @@
+using WinBackground;
+
 namespace MeetingSummaries.Tests;
 
 public class CliTests : IDisposable
@@ -40,6 +42,51 @@ public class CliTests : IDisposable
     {
         Assert.Equal(0, Run("", "--config", ws.Config.Path, "hook").Code);
         Assert.Equal(0, ws.QueueRunnerStarts);
+    }
+
+    [Fact]
+    public void The_hook_starts_the_runner_detached_with_the_settings_and_logs_its_start()
+    {
+        // 1.8.6: started with Shell.StartDetached (it inherits none of the hook's handles, so doc-filer isn't held up for
+        // the whole draft), with --config, and the start said in the log.
+        Assert.Equal(0, Run(ws.TranscriptPath, "--config", ws.Config.Path, "hook").Code);
+        var (exe, args) = Assert.Single(ws.RunnerStarts);
+        Assert.Equal(@"C:\tools\meeting-summaries-background.exe", exe);
+        Assert.Equal(["--config", ws.Config.Path, "run-queue"], args);
+        var log = File.ReadAllText(ws.Config.LogFile);
+        var queued = log.IndexOf("  queued a draft: meetings/alex/2026-11-06.md\r\n", StringComparison.Ordinal);
+        var started = log.IndexOf("  queue runner started (pid 4120)\r\n", StringComparison.Ordinal);
+        Assert.True(queued >= 0 && started > queued, log);
+    }
+
+    [Fact]
+    public void A_runner_that_fails_at_start_is_logged_with_what_it_said_and_the_draft_stays_queued()
+    {
+        ws.RunnerStart = (_, _) => new DetachedStart(4120, 2, "usage: meeting-summaries ...\nmeeting-summaries: error: unrecognized arguments: x\n");
+        Assert.Equal(0, Run(ws.TranscriptPath, "--config", ws.Config.Path, "hook").Code);
+        Assert.Contains("  the queue runner exited 2 at start: usage: meeting-summaries ... | meeting-summaries: error: unrecognized arguments: x; "
+                        + "the queue waits for claude-headless's next run (up to 15 min)\r\n", File.ReadAllText(ws.Config.LogFile));
+        Assert.Single(ws.Queue.Pending());
+    }
+
+    [Fact]
+    public void A_runner_that_cannot_be_started_is_logged_and_the_hook_still_succeeds()
+    {
+        ws.RunnerStart = (_, _) => throw new System.ComponentModel.Win32Exception(2);
+        Assert.Equal(0, Run(ws.TranscriptPath, "--config", ws.Config.Path, "hook").Code);
+        Assert.Contains("  couldn't start the queue runner ([WinError 2] The system cannot find the file specified): "
+                        + "the queue waits for claude-headless's next run (up to 15 min)\r\n", File.ReadAllText(ws.Config.LogFile));
+        Assert.Single(ws.Queue.Pending());
+    }
+
+    [Fact]
+    public void The_runners_command_line_with_the_settings_runs_the_queue()
+    {
+        Assert.Equal(0, Run(ws.TranscriptPath, "--config", ws.Config.Path, "hook").Code);
+        ws.Queue.Take();   // the draft itself isn't run here
+        var (code, output, _) = Run("", [.. ws.RunnerStarts[0].Args]);
+        Assert.Equal(0, code);
+        Assert.Equal("0 job(s) run; 0 still queued.\n", output);
     }
 
     [Fact]

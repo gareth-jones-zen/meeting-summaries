@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using ClaudeHeadless;
@@ -56,8 +57,32 @@ public sealed class SummariesHost
     public Func<ITask> CheckSharesTask { get; init; } = () => new ScheduledTask(ShareChecks.TaskName,
         "meeting-summaries: every 15 minutes, finalised summaries whose [[share]] rule asks for a post, a preview or a shareable version");
 
-    /// <summary>Starts the queue runner in the background and returns at once (a second runner just exits).</summary>
-    public Action StartQueueRunner { get; init; } = () => { };
+    /// <summary>Starts a program in the background: background-tools-lib's Shell.StartDetached (windowless, none of this
+    /// process's handles, a 2-second watch for an early exit). Tests give a fake.</summary>
+    public Func<string, IReadOnlyList<string>, DetachedStart> StartDetached { get; init; } = (exe, args) => Shell.StartDetached(exe, args);
+
+    /// <summary>Starts the queue runner (the windowless twin's `run-queue`, with these settings) and returns in about 2
+    /// seconds (a second runner just exits), saying in the log how it went.
+    /// <para>1.8.6: until then the runner was started with Process.Start, so it inherited the hook's output pipes, and
+    /// whatever ran the hook and read its output to the end (doc-filer's after_run) waited for the whole queue: 4-5
+    /// minutes behind a draft, before doc-filer ran meeting-preps' hook (7 Dec 2026). Now it inherits nothing, and a
+    /// runner that fails at start is logged here, with what it said (it may have no log of its own open yet).</para></summary>
+    public void StartQueueRunner(Config config, Action<string> log)
+    {
+        DetachedStart started;
+        try
+        {
+            started = StartDetached(BackgroundExe, ["--config", config.Path, "run-queue"]);
+        }
+        catch (Win32Exception error)
+        {
+            log($"couldn't start the queue runner ({Shell.WinErrorText(error)}): the queue waits for claude-headless's next run (up to 15 min)");
+            return;
+        }
+        log(started.FailedAtStart
+            ? $"the queue runner {started.Describe()}; the queue waits for claude-headless's next run (up to 15 min)"
+            : $"queue runner {started.Describe()}");
+    }
 
     /// <summary>The calendar, for finding a meeting and its chat (1.5.0, [[share]] only). Made when first needed.</summary>
     public Func<Config, IMeetingFinder> Meetings { get; init; } = CalendarFor;
@@ -99,14 +124,6 @@ public sealed class SummariesHost
 
     /// <summary>The seat's queue task ('claude-headless run-queue'), which `autostart` changes; a fake in tests.</summary>
     public Func<ITask> QueueTask { get; init; } = () => new ScheduledTask(HeadlessCli.TaskName, HeadlessCli.TaskDescription);
-
-    /// <summary>The real queue runner: the windowless twin's run-queue, detached.</summary>
-    public static Action Detached(string backgroundExe) => () =>
-    {
-        var info = new ProcessStartInfo(backgroundExe) { UseShellExecute = false, CreateNoWindow = true };
-        info.ArgumentList.Add("run-queue");
-        using var _ = Process.Start(info);
-    };
 
     private static Completed Run(IReadOnlyList<string> argv, string input, string cwd, TimeSpan timeout)
     {
