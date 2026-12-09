@@ -495,16 +495,18 @@ public static partial class Share
 
     /// <summary>Why a summary's shared: entries stop this transcript being posted on request, or null if they don't.
     /// A part is stopped only by its own part's entry, or by a plain "transcript" entry, which doesn't say which part
-    /// went; any other transcript is stopped by any transcript entry.</summary>
+    /// went; any other transcript is stopped by any transcript entry. When the meeting's first part is an unsuffixed
+    /// x.md (recorded before a second part existed, so posted as plain "transcript"), a plain entry is part 1's.</summary>
     private static string? SummarySaysPosted(List<string> entries, string transcript, string summaryRel)
     {
         var transcriptEntries = entries.Where(e => e.Contains("transcript", StringComparison.OrdinalIgnoreCase)).ToList();
-        if (Draft.PartNumber(transcript) is not { } part)
+        if (Draft.PartOf(transcript) is not { } part)
             return transcriptEntries.FirstOrDefault() is { } any
                 ? $"Already posted: {summaryRel} says so in its frontmatter (shared: {any}). Not posted again."
                 : null;
+        int? plainIs = Draft.PartNumber(Draft.Parts(transcript)[0]) is null ? 1 : null;
         int? PartOf(string entry) => PartEntry().Match(entry) is { Success: true } m
-            && int.TryParse(m.Groups["n"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+            && int.TryParse(m.Groups["n"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : plainIs;
         if (transcriptEntries.FirstOrDefault(e => PartOf(e) == part) is { } same)
             return $"Already posted: {summaryRel} says so in its frontmatter (shared: {same}). Not posted again.";
         if (transcriptEntries.FirstOrDefault(e => PartOf(e) is null) is { } plain)
@@ -579,6 +581,23 @@ public static partial class Share
         foreach (var record in LoadState(config).Where(r => wanted.Contains(r.Transcript)))
             summary = WithShared(summary, EntryFor(record));
         return summary;
+    }
+
+    /// <summary>A draft written over an earlier one (a later part arrived) keeps the earlier one's shared: entries,
+    /// first, and the line's trailing comment.</summary>
+    public static string KeepShared(string previous, string summary)
+    {
+        foreach (var entry in SharedEntries(previous))
+            summary = WithShared(summary, entry);
+        if (SharedLine().Match(Frontmatter(previous)) is not { Success: true } old || old.Groups["comment"].Length == 0)
+            return summary;
+        var text = summary.Replace("\r\n", "\n");
+        var front = Frontmatter(text);
+        var line = SharedLine().Match(front);
+        if (!line.Success || line.Groups["comment"].Length > 0)
+            return summary;
+        return front[..line.Index] + PyStr.RStrip(line.Value) + old.Groups["comment"].Value + front[(line.Index + line.Length)..]
+               + text[front.Length..];
     }
 
     // ---------------------------------------------------------------- raising what needs the owner
@@ -1073,12 +1092,19 @@ public static partial class Share
             ? m.Groups[1].Value.Trim().Trim('"', '\'')
             : null;
 
+    /// <summary>The transcripts a summary's frontmatter names in its transcript: field, resolved beside the summary.</summary>
+    internal static List<string> TranscriptsOf(string summaryPath, string front) =>
+        (Field(front, "transcript") ?? "").Trim('[', ']').Split(',').Select(t => t.Trim().Trim('"', '\''))
+            .Where(t => t.Length > 0).Select(t => PyPath.Resolve(Path.Combine(Paths.Parent(summaryPath), t))).ToList();
+
+    /// <summary>Whether a summary's frontmatter says it's still a draft (status: draft).</summary>
+    internal static bool IsDraft(string summary) => DraftStatus().IsMatch(Frontmatter(summary));
+
     internal static SummaryInfo ReadSummary(string summaryPath)
     {
         var summary = PyStr.ReadText(summaryPath).Replace("\r\n", "\n");
         var front = Frontmatter(summary);
-        var transcripts = (Field(front, "transcript") ?? "").Trim('[', ']').Split(',').Select(t => t.Trim().Trim('"', '\''))
-            .Where(t => t.Length > 0).Select(t => PyPath.Resolve(Path.Combine(Paths.Parent(summaryPath), t))).ToList();
+        var transcripts = TranscriptsOf(summaryPath, front);
         var transcript = transcripts.FirstOrDefault()
                          ?? Path.Combine(Paths.Parent(Paths.Parent(summaryPath)), Paths.Name(summaryPath));
         var meeting = File.Exists(transcript) ? Identify(PyStr.ReadText(transcript)) : null;

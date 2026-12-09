@@ -131,9 +131,22 @@ These came from reviewing the first hundred or so drafts:
   Set `dictation` to the names you use and their manglings, or `[]` to turn it off;
   `meeting-summaries dictation <transcript>` runs it alone.
 - **Claude only reads.** It runs headless in your workspace with Read, Grep and Glob, and no
-  connectors; the tool writes the file. **A summary that exists is never overwritten.**
+  connectors; the tool writes the file. **A finalised summary is never overwritten**, and a draft
+  only when a later part of its meeting arrives (below).
 - **A meeting split across recordings is one meeting:** `x-part1.md` and `x-part2.md` get one
-  summary, `summaries/x.md`, from every part.
+  summary, `summaries/x.md`, from every part. **An unsuffixed `x.md` is part 1** when `x-part2.md`
+  (or later) is beside it and `x-part1.md` isn't: a first recording fetched before a second
+  existed (a short false start, say, then the real meeting recorded separately).
+- **A part that arrives after its meeting's summary was drafted** (one the summary's `transcript:`
+  field doesn't list) is handled by the summary's state:
+  - **still a draft** (`status: draft`): redrafted from every part, replacing the draft. Its
+    `shared:` entries (and the line's comment) are kept, and posts recorded in `share_state` are
+    carried in as for any draft. The log says `redrafted from all parts: a later part arrived
+    (x-part2.md)`, and the new part's review-queue item gets `summary_redrafted` as well as
+    `summary_draft`. A redraft held up by the usage limit is queued and redrafts when it runs.
+  - **finalised**: left alone. The part is raised as a **`summary/later-part`** item (below);
+    nothing is drafted.
+  - A summary that already lists the part is left alone.
 - **The usage limit doesn't lose drafts.** They're queued with the reset time and notified once;
   the queue task (claude-headless's `autostart on`, or this tool's when claude-headless isn't installed)
   works through the queue every 15 minutes, and so does the hook whenever a new transcript arrives.
@@ -148,6 +161,27 @@ whatever reads the queue at the start of your day can say which transcripts have
 under a lock between processes and replaced atomically), so the tools share the file.
 
 - A transcript with no item is no error, and nothing is added. A draft written with `--out` isn't noted.
+- **A redraft** (a later part arrived while the summary was a draft) also gives the new part's item
+  `summary_redrafted`, a line saying the summary was redrafted from all parts and the earlier draft replaced.
+
+### A part after the summary was finalised: `summary/later-part`
+
+When a part of a meeting arrives after its summary was finalised, the summary isn't touched and nothing is drafted.
+Instead an item of type `summary/later-part` is added under `source`, once per part and summary:
+
+| Field | |
+|---|---|
+| `path` | the new part (`meetings/weekly-sync/2026-12-08-part2.md`) |
+| `summary` | the finalised summary (`meetings/weekly-sync/summaries/2026-12-08.md`) |
+| `title` | "Weekly sync 2026-12-08: part 2 arrived after the summary was finalised" (the summary's `title:` and `date:`) |
+| `arrived` | when it was raised |
+
+**What to do with it:** read the new part. If it adds nothing (a false start, a few minutes after the end), close
+the item. If it holds the meeting, or more of it, either add what it says to the summary by hand and list the part in
+its `transcript:` field, or put `status: draft` back in the summary's frontmatter and run
+`meeting-summaries draft <the new part>`: it's redrafted from every part, keeping its `shared:` line, for you to
+finalise again (anything you changed by hand in it is replaced, so note it first). With no `[review]`, it's a
+notification instead.
 
 ### The hook can raise the items itself (1.4.0)
 
@@ -245,8 +279,9 @@ other reason, it's a **`share/failed`** item and a notification. A held summary 
 - **Each post is recorded** in `share_state` (transcript, kind, chat, time), and **as a `shared:` line in the summary's
   frontmatter**: `shared: [transcript 2026-11-12 09:42, summary 2026-11-12 16:05]`. A transcript posted before its
   summary exists is carried into the draft when it's written. **A meeting recorded in parts** (`x-part1.md`,
-  `x-part2.md`) has one summary, so its entries say which part went: `transcript part2 2026-11-12 10:15` (1.6.1). A
-  trailing comment on the line (`]   # posted by hand`) is allowed and kept.
+  `x-part2.md`) has one summary, so its entries say which part went: `transcript part2 2026-11-12 10:15` (1.6.1). An
+  unsuffixed first part (`x.md` beside `x-part2.md`) was posted as plain `transcript <time>`, so on such a meeting a
+  plain entry is part 1's. A trailing comment on the line (`]   # posted by hand`) is allowed and kept.
 - **Someone a file couldn't be shared with is said and recorded** (1.8.4). teams-post (0.8.0) leaves a chat member
   whose account wasn't found (a leaver) out of an attachment's sharing and says "not shared with: Lee Leaver (account
   not found)"; meeting-summaries passes that on for a transcript (the hook's post and `share transcript`) and a
@@ -282,7 +317,8 @@ attachment name, the same record. **It's never posted twice:** it refuses if `sh
 posted, or if its summary's `shared:` line has a transcript entry (which is how a post made by hand can be recorded),
 and says which. **For a part, only that part's entry stops it** (`transcript part2 ...`); a plain `transcript <time>`
 entry on a split meeting's summary doesn't say which part went, so it refuses and says so: `share_state` is the record
-per part, so look in the chat, and if the part isn't there, make the entry say which part went. It needs `teams_post`,
+per part, so look in the chat, and if the part isn't there, make the entry say which part went. Where the first part
+is an unsuffixed `x.md`, a plain entry is that part's: it stops `x.md` and not `x-part2.md`. It needs `teams_post`,
 even with no rule.
 
 ```

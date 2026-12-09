@@ -621,6 +621,26 @@ public sealed class ShareTests : IDisposable
     }
 
     [Fact]
+    public void On_request_an_unsuffixed_first_recording_is_part_1_and_its_plain_entry_doesnt_stop_part_2()
+    {
+        // 1.10.0: 2026-11-12.md was posted before a second recording existed, so its entry is plain "transcript"
+        Workspace.Write(PartPath(2), TranscriptText);
+        Workspace.Write(SummaryPath, SummaryWith("transcript 2026-11-10 10:00"));
+        var (code, output) = ShareTranscript(ws, PartPath(2), "--yes");
+        Assert.Equal(0, code);
+        Assert.Contains("shared: transcript part2 2026-11-12 09:30", output);
+        Assert.Equal(["transcript 2026-11-10 10:00", "transcript part2 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(SummaryPath)));
+
+        // the first recording: its plain entry stops it, part 2's alone wouldn't
+        (code, output) = ShareTranscript("--yes");
+        Assert.Equal(1, code);
+        Assert.Contains("Already posted: meetings/weekly-sync/summaries/2026-11-12.md says so in its frontmatter (shared: transcript 2026-11-10 10:00).", output);
+        Workspace.Write(SummaryPath, SummaryWith("transcript part2 2026-11-12 09:30"));
+        (code, _) = ShareTranscript("--yes");
+        Assert.Equal(0, code);
+    }
+
+    [Fact]
     public void The_hook_records_which_part_it_posted()
     {
         WriteParts();

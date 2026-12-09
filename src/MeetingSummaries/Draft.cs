@@ -11,8 +11,10 @@ namespace MeetingSummaries;
 /// - **The model only reads.** Claude Code runs headless in the workspace with Read, Grep and Glob, and no
 ///   connectors; this writes the file.
 /// - **A split meeting is one meeting.** `x-part1.md`, `x-part2.md` get one summary, `summaries/x.md`, from every
-///   part; a later part's draft waits for the first.
-/// - **A summary that already exists is never overwritten**, draft or finished.
+///   part; a later part's draft waits for the first. An unsuffixed `x.md` beside `x-part2.md` is part 1.
+/// - **A finalised summary is never overwritten.** A draft is replaced only when a part its `transcript:` field
+///   doesn't list arrives: redrafted from every part, keeping its `shared:` entries. A part that arrives after the
+///   summary was finalised is raised as a summary/later-part item instead.
 /// - **Every quote is checked against the transcript** (QuoteCheck), and the result goes at the top of "For
 ///   review", so the reviewer checks only the quotes that need it.
 /// - **Lines that may be instructions dictated to an assistant** ("Claude, add an item...") are put to the owner at
@@ -41,16 +43,27 @@ public static partial class Draft
 
     private static readonly Regex Fences = new(@"^```(?:markdown|md)?" + S + @"*\n|\n```" + S + "*$", RegexOptions.CultureInvariant);
 
-    /// <summary>Every part of a split meeting, in order (just the transcript if it isn't one).</summary>
+    /// <summary>Every part of a split meeting, in order (just the transcript if it isn't one). An unsuffixed `x.md` is
+    /// part 1 when `x-part2.md` (or later) is beside it and `x-part1.md` isn't: the first recording, fetched before a
+    /// second existed.</summary>
     public static List<string> Parts(string transcript)
     {
         var match = Part().Match(Paths.Stem(transcript));
-        if (!match.Success)
-            return [transcript];
+        var stem = match.Success ? match.Groups["base"].Value : Paths.Stem(transcript);
         var folder = Paths.Parent(transcript);
         var suffix = Paths.Suffix(transcript);
-        var prefix = match.Groups["base"].Value + "-part";
-        var found = Directory.Exists(folder)
+        var found = Numbered(folder, stem, suffix);
+        if (found.Count == 0 || found.Any(p => PartNumber(p) == 1))
+            return match.Success && found.Count > 0 ? found : [transcript];
+        var first = PyPath.Pure(Path.Combine(folder, stem + suffix));
+        return File.Exists(first) ? [first, .. found] : match.Success ? found : [transcript];
+    }
+
+    /// <summary>The x-partN files of a meeting in a folder, in order.</summary>
+    private static List<string> Numbered(string folder, string stem, string suffix)
+    {
+        var prefix = stem + "-part";
+        return Directory.Exists(folder)
             ? Directory.EnumerateFiles(folder)
                 .Where(p => Paths.Name(p).StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
                             && Paths.Name(p).EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
@@ -62,8 +75,12 @@ public static partial class Draft
                 .Select(p => p.Path)
                 .ToList()
             : [];
-        return found.Count > 0 ? found : [transcript];
     }
+
+    /// <summary>Which part of its meeting a transcript is: x-part2.md 2; an unsuffixed x.md 1 when it's the first of
+    /// several parts (Parts); otherwise null.</summary>
+    public static int? PartOf(string transcript) =>
+        PartNumber(transcript) ?? (Parts(transcript).Count > 1 ? 1 : null);
 
     /// <summary>Which part of a split meeting a transcript is (x-part2.md: 2), or null if it isn't one.</summary>
     public static int? PartNumber(string transcript) =>
@@ -199,16 +216,24 @@ public static partial class Draft
 
     /// <summary>[review]: each of the transcripts' items in the review queue (under the settings' source, with that
     /// path) gets summary_draft, the draft's path. An item that isn't there is no error; nothing it does stops the
-    /// draft, and the log has only a count.</summary>
-    public static void Review(Config config, IReadOnlyList<string> transcripts, string summary, Action<string> log)
+    /// draft, and the log has only a count. redrafted: the parts whose arrival replaced an earlier draft (a later part);
+    /// their items also get summary_redrafted, saying so.</summary>
+    public static void Review(Config config, IReadOnlyList<string> transcripts, string summary, Action<string> log,
+        IReadOnlyCollection<string>? redrafted = null)
     {
         if (config.Review is not { } review)
             return;
         try
         {
             var queue = review.Open();
-            var noted = transcripts.Sum(path => queue.Update(review.Source, new JsonObject { ["path"] = path },
-                new JsonObject { ["summary_draft"] = summary }));
+            var noted = transcripts.Sum(path =>
+            {
+                var fields = new JsonObject { ["summary_draft"] = summary };
+                if (redrafted?.Contains(path, StringComparer.OrdinalIgnoreCase) == true)
+                    fields["summary_redrafted"] = $"{summary} was redrafted from all parts when this part arrived: the earlier "
+                                                  + "draft, from the parts before it, was replaced.";
+                return queue.Update(review.Source, new JsonObject { ["path"] = path }, fields);
+            });
             log($"  review: the draft noted against {noted} item(s) under {review.Source}");
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -217,28 +242,56 @@ public static partial class Draft
         }
     }
 
-    /// <summary>Draft and write. Returns "written", "exists", "waiting" (a later part), "queued" or "limit" (usage
-    /// limit). out: write there instead, for comparing and testing: no ledger, no after_draft, never queued.</summary>
+    /// <summary>The review-queue type for a later part that arrived after its meeting's summary was finalised.</summary>
+    public const string LaterPartType = "summary/later-part";
+
+    /// <summary>Draft and write. Returns "written", "redrafted" (a later part arrived and the draft was replaced),
+    /// "exists", "finalised" (a later part arrived after the summary was finalised: raised, not drafted), "waiting" (a
+    /// later part), "queued" or "limit" (usage limit). out: write there instead, for comparing and testing: no ledger,
+    /// no after_draft, never queued.</summary>
     public static string WriteDraft(Config config, string transcript, Action<string> log, SummariesHost host, string? output = null)
     {
         transcript = PyPath.Resolve(transcript);
         var every = Parts(transcript);
-        if (output is null && !string.Equals(every[0], transcript, StringComparison.OrdinalIgnoreCase) && File.Exists(every[0]))
+        var target = output ?? SummaryPath(config, transcript);
+        // A meeting in parts whose summary exists: a part its transcript: field doesn't list arrived after it was
+        // drafted. A draft is redrafted from every part; a finalised summary is never touched, and the part is raised.
+        string? earlier = null;
+        List<string> later = [];
+        if (output is null && File.Exists(target))
+        {
+            var existing = PyStr.ReadText(target);
+            if (every.Count > 1)
+            {
+                var covered = Share.TranscriptsOf(target, Share.Frontmatter(existing));
+                later = every.Where(p => !covered.Any(c => PyPath.Same(c, p))).ToList();
+            }
+            if (later.Count == 0)
+            {
+                log($"{config.Relative(transcript)}: a summary already exists ({config.Relative(target)}), not overwriting");
+                return "exists";
+            }
+            if (!Share.IsDraft(existing))
+            {
+                foreach (var part in later)
+                    RaiseLaterPart(config, part, target, existing, log, host);
+                return "finalised";
+            }
+            earlier = existing;
+        }
+        if (earlier is null && output is null && !string.Equals(every[0], transcript, StringComparison.OrdinalIgnoreCase) && File.Exists(every[0]))
         {
             host.Queue.Add(host.DraftCommand(config, every[0]), config.Workspace);
             log($"{config.Relative(transcript)}: part of a split meeting; drafted with {Paths.Name(every[0])}");
             return "waiting";
         }
-        var target = output ?? SummaryPath(config, transcript);
-        if (output is null && File.Exists(target))
-        {
-            log($"{config.Relative(transcript)}: a summary already exists ({config.Relative(target)}), not overwriting");
-            return "exists";
-        }
         var rel = every.Select(config.Relative).ToList();
         var folder = Paths.Parent(SummaryPath(config, transcript));
         var previous = Directory.Exists(folder) || File.Exists(folder) ? config.Relative(folder) + "/" : null;
         var prompt = Prompt.Build(config, rel, previous);
+        if (earlier is not null)
+            prompt += $"\n\n{config.Relative(target)} is an earlier draft from only some of these parts, and this draft replaces "
+                      + "it: draft from the transcripts, not from it.";
         string[] command = ["-p", "--output-format", "json", "--model", config.Model,
             "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--permission-mode", "dontAsk"];
         JsonObject result;
@@ -276,15 +329,29 @@ public static partial class Draft
         if (left.Count > 0)
             text = WithNoted(text, "- **[Noted]** The frontmatter doesn't read as YAML and wasn't repaired: "
                                    + string.Join("; ", left) + ". Fix it by hand.\n");
+        if (earlier is not null)
+        {
+            // Finalised while Claude was drafting: left alone, as any finalised summary is.
+            if (File.Exists(target) && PyStr.ReadText(target) is var now && now != earlier && !Share.IsDraft(now))
+            {
+                foreach (var part in later)
+                    RaiseLaterPart(config, part, target, now, log, host);
+                return "finalised";
+            }
+            text = Share.KeepShared(earlier, text);   // what the draft it replaces recorded as posted
+        }
         if (output is null)
             text = Share.CarryInto(config, text, rel);   // a transcript already posted to the meeting's chat (1.5.0)
         Directory.CreateDirectory(Paths.Parent(target));
         PyStr.WriteText(target, text);
         var added = output is not null ? 0 : AddToLedger(config, text, target, host.Today());
-        log($"{rel[0]}: draft written to {(output is not null ? PyPath.Pure(target) : config.Relative(target))} ({Py.Str(result["num_turns"])} turns"
+        var redrafted = earlier is not null
+            ? $"redrafted from all parts: a later part arrived ({string.Join(", ", later.Select(Paths.Name))}); "
+            : "";
+        log($"{rel[0]}: {redrafted}draft written to {(output is not null ? PyPath.Pure(target) : config.Relative(target))} ({Py.Str(result["num_turns"])} turns"
             + (added > 0 ? $"; {added} question(s) added to the ledger" : "") + ")");
         if (output is null)
-            Review(config, rel, config.Relative(target), log);
+            Review(config, rel, config.Relative(target), log, later.Select(config.Relative).ToList());
         if (config.AfterDraft.Count > 0 && output is null)
         {
             var report = new JsonObject
@@ -311,6 +378,43 @@ public static partial class Draft
                 log($"  after_draft failed: {error.Message}");
             }
         }
-        return "written";
+        return earlier is not null ? "redrafted" : "written";
+    }
+
+    /// <summary>A part that arrived after its meeting's summary was finalised: a summary/later-part item in [review]'s
+    /// queue (path: the part; summary), once per part and summary; with no queue, a notification. Nothing is drafted.</summary>
+    private static void RaiseLaterPart(Config config, string part, string summary, string text, Action<string> log, SummariesHost host)
+    {
+        var partRel = config.Relative(part);
+        var summaryRel = config.Relative(summary);
+        var front = Share.Frontmatter(text);
+        var meeting = Share.Field(front, "title") ?? Paths.Name(Paths.Parent(Paths.Parent(summary)));
+        var date = Share.Field(front, "date") ?? Paths.Stem(summary);
+        var title = $"{meeting} {date}: part {PartOf(part) ?? 1} arrived after the summary was finalised";
+        log($"{partRel}: {summaryRel} is finalised and doesn't cover this part; not redrafted, raised for the owner ({LaterPartType})");
+        if (config.Review is not { } review)
+        {
+            host.Notify("A meeting part arrived after its summary was finalised", [title, $"Log: {config.LogFile}"]);
+            return;
+        }
+        try
+        {
+            var queue = review.Open();
+            if (queue.Items(review.Source).Any(i => (string?)i["type"] == LaterPartType && (string?)i["path"] == partRel
+                                                    && (string?)i["summary"] == summaryRel))
+                return;
+            queue.Add(review.Source, LaterPartType, new JsonObject
+            {
+                ["arrived"] = host.Now().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture),
+                ["path"] = partRel,
+                ["summary"] = summaryRel,
+                ["title"] = title,
+            });
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            log($"  review queue failed: {error.Message}");
+            host.Notify("A meeting part arrived after its summary was finalised", [title, $"Log: {config.LogFile}"]);
+        }
     }
 }
