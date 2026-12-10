@@ -87,7 +87,8 @@ repo = "."                           # the repository's top (relative to this fi
 
 **`style` is where your own rules go**: what stays out of a summary (health, family, small talk),
 how to spell people's names, which labels you use. They're added to the tool's own rules and win
-where they differ.
+where they differ. **The headings come from `template` and `style`** (since 1.11.0): the tool's own list
+(Purpose, Key points, Decisions, Actions, Open questions, Transcript notes) is used only when neither gives one.
 
 ## What a draft looks like, and why
 
@@ -116,6 +117,15 @@ These came from reviewing the first hundred or so drafts:
 - **"For review" is labelled, so you answer only what needs you.** In a batch of 13 drafts there
   were about 100 review items, and only 8 needed the owner. **[owner]** questions come first;
   **[Noted]** items are readings the draft chose, accepted unless they look wrong.
+- **An action is a commitment** (1.11.0): something a person in the meeting said they would do, or
+  accepted when asked, in that meeting, with its owner and timestamp. A review of one owner's posted
+  summaries found only about a third of their actions were: updates, hopes, plans in passing, diary
+  facts, lessons, "we should" with no taker, unaccepted asks and asks of people who weren't there had
+  become actions. Those aren't actions; the speaker's hedge is kept, and a date given only if one was
+  spoken. Your `style` can say where the rest goes.
+- **Earlier summaries are context, not a model** (1.11.0). The draft reads the two most recent in
+  the meeting's folder for who's who and what's under way, never for format: reading them "for format"
+  made old habits copy themselves forward after the rules changed.
 - **Every quote is checked against the transcript** (`meeting-summaries check` runs the same check
   on any summary). About 750 quotes in that batch; 4 didn't say what the transcript says. One had an
   added "not", which reads fine and inverts the meaning, so **a negation the transcript doesn't have
@@ -218,7 +228,7 @@ other, through [teams-post](https://github.com/gareth-jones-zen/teams-post) (0.5
 | | Transcript | Summary |
 |---|---|---|
 | **When** | As soon as the hook is given it (minutes after the meeting) | When you run `share summary` on the finalised summary |
-| **What** | The transcript file, attached, with one line: "Transcript of *meeting*, *date*: speech-to-text, so names and terms may be wrong" | The attendee version: Purpose, Decisions, Actions and Open questions (Key points only if the rule says), copied from the summary, never rewritten; then "Summary of *meeting*, *date*, by *share_name*'s assistant, checked by *share_name*." |
+| **What** | The transcript file, attached, with one line: "Transcript of *meeting*, *date*: speech-to-text, so names and terms may be wrong" | The attendee version: Purpose, Decisions, Actions and Open questions (Key points only if the rule says), copied from the summary, never rewritten, so any other section (a "Raised, not committed" or "After the meeting" for your own tracking) stays out, and a gist for the room belongs in Purpose; then "Summary of *meeting*, *date*, by *share_name*'s assistant, checked by *share_name*." |
 | **Who says yes** | The rule: it posts without asking | You, each time: a preview, then `--yes` |
 
 **Nothing is posted unless a rule opts the meeting in, or you ask** (`share transcript`, below). With no `[[share]]`
@@ -433,9 +443,10 @@ meeting-summaries shareable meetings/ad-hoc/summaries/2026-11-30-MCP.md --raise 
   `share_style`, `context` and the ledger's Settled answers; the transcript only to check quotes. Claude only reads, as
   for a summary.
 - **Written to `shareable_folder` + the summary's path**: `# [DRAFT] <title>`, an italic line (the date, who was there
-  with their roles), `## TL;DR` (about 100 words), `## Key points` (6 to 8 one-line bullets, the last "Next"), then
-  `## In more detail` ("Where we landed", "Next steps", "Open questions"). No frontmatter, owner questions or transcript
-  notes. **Never overwritten**: move it aside to draft again. With `[git]`, committed as drafted (1.9.0, below).
+  with their roles), `## TL;DR` (about 100 words, keeping the summary's hedges and saying whose view a view is),
+  `## Key points` (6 to 8 one-line bullets, the last "Next"), then `## In more detail` ("Where we landed", "Next steps"
+  from the summary's Actions, "Open questions"). No frontmatter, owner questions, transcript notes, or "Raised, not
+  committed" and "After the meeting" sections (the owner's own tracking; 1.11.0). **Never overwritten**: move it aside to draft again. With `[git]`, committed as drafted (1.9.0, below).
 - **What it left out and why** (with the rule applied), the quote check and any `never_terms` match go in the output
   and the item (`left_out`, `check`, `to`, `copy_to`, `command`), **never in the file**.
 - **On `"auto"`**, a draft whose quotes all match and with no need-to-know term has `[DRAFT]` taken off and is posted;

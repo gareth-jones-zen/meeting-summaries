@@ -38,6 +38,24 @@ public class SettingsTests : IDisposable
     }
 
     [Fact]
+    public void Prompt_reads_earlier_summaries_for_context_takes_the_shape_from_the_house_rules_and_tests_actions()
+    {
+        var text = Prompt.Build(ws.Config, ["meetings/alex/2026-11-06.md"], "meetings/alex/summaries/");
+        // Earlier summaries are context, never the model for format (old habits would reinforce themselves).
+        Assert.Contains("two most recent summaries in meetings/alex/summaries/, if any, for context", text);
+        Assert.Contains("not for format", text);
+        Assert.DoesNotContain("for format and context", text);
+        // No fixed heading list that a house rule's shape would contradict: the template and house rules give them.
+        Assert.Contains("the headings the template and the house rules\n  give; with neither: Purpose", text);
+        Assert.DoesNotContain("these headings", text);
+        // The action test, and the house rules still winning.
+        Assert.Contains("An action is something a person in the meeting said they would do, or accepted when asked, in this meeting", text);
+        Assert.Contains("an ask\n  nobody accepted, or anything for someone who wasn't there", text);
+        Assert.DoesNotContain("Actions name their owner.", text);
+        Assert.Contains("House rules. Where they differ from the above, they win:", text);
+    }
+
+    [Fact]
     public void Settings_resolve_paths_and_defaults()
     {
         Assert.Equal(PyPath.Resolve(ws.Work), ws.Config.Workspace);

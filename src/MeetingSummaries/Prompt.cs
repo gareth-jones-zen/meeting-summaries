@@ -4,7 +4,8 @@ using PyCompat;
 namespace MeetingSummaries;
 
 /// <summary>The drafting prompt: the tool's own rules, then the settings' house rules, which win where they differ.
-/// Byte for byte the prompt the Python version sent.</summary>
+/// The Python version's prompt until 1.11.0, which made earlier summaries context only, deferred the headings to the
+/// template and house rules, and added the action test.</summary>
 public static partial class Prompt
 {
     [GeneratedRegex(@"\{(\w+)\}", RegexOptions.CultureInvariant)]
@@ -26,7 +27,7 @@ public static partial class Prompt
             // Python formats a list here for a split meeting: "['x-part1.md', 'x-part2.md']".
             ["name"] = names.Count == 1 ? names[0] : "[" + string.Join(", ", names.Select(Py.ReprString)) + "]",
             ["previous"] = previousFolder is not null
-                ? $"Also read the two most recent summaries in {previousFolder}, if any, for format and context.\n"
+                ? $"Also read the two most recent summaries in {previousFolder}, if any, for context (who's who, what's under way), not for format: they may predate the current template and house rules.\n"
                 : "",
             ["template"] = config.TemplateFile is { } template
                 ? $"Follow the template {config.Relative(template)} for the summary's shape.\n"

@@ -387,6 +387,9 @@ public sealed class ShareableTests : IDisposable
         Assert.Contains("Summary: meetings/weekly-sync/summaries/2026-11-12.md", prompt);
         Assert.Contains("Transcript: meetings/weekly-sync/2026-11-12.md. Only to check", prompt);
         Assert.Contains("The owner's rules for what's shared. Where they differ from the above, they win:\n\n- British English.", prompt);
+        Assert.Contains("Keep the summary's\n  hedges, and say whose view a view is.", prompt);
+        Assert.Contains("\"### Next steps\" (the summary's\n  Actions, each with its owner)", prompt);
+        Assert.Contains("A \"Raised, not committed\" or \"After the meeting\" section", prompt);
 
         var item = Assert.Single(Items(ws, Share.ShareableDraftType));
         Assert.Equal("comms/shares/meetings/weekly-sync/summaries/2026-11-12.md", (string?)item["path"]);

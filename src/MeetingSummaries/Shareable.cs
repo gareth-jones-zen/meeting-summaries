@@ -75,14 +75,16 @@ public static partial class Shareable
         - "# [DRAFT] <title>": a short title saying what the meeting was about, for someone who wasn't there.
         - Then an italic line: the date (as "30 November 2026") and who was there, each with their role where the
           summary or the files above give it.
-        - "## TL;DR": about 100 words: what it was about, where it landed, and what happens next.
+        - "## TL;DR": about 100 words: what it was about, where it landed, and what happens next. Keep the summary's
+          hedges, and say whose view a view is.
         - "## Key points": 6 to 8 bullets of one line each, each starting with a bold phrase; the last starts
           "**Next:**".
         - "## In more detail": the key points tidied, under ### subheadings by topic; then "### Where we landed" when
-          there were working positions or decisions (say plainly if there were none), "### Next steps" (each with its
-          owner) and "### Open questions".
+          there were working positions or decisions (say plainly if there were none), "### Next steps" (the summary's
+          Actions, each with its owner) and "### Open questions".
         - No frontmatter, no "For review", no transcript notes, no questions for {owner}, and nothing personal (health,
-          family, small talk).
+          family, small talk). A "Raised, not committed" or "After the meeting" section is {owner}'s own tracking:
+          leave it out.
         - Plain English, short sentences, bold for the point of each bullet. Keep the numbers and the names of systems,
           vendors and people. A quotation must be the speaker's words, in italics; never a paraphrase in quotation marks.
         {style}

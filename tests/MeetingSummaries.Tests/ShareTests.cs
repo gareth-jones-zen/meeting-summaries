@@ -369,6 +369,75 @@ public sealed class ShareTests : IDisposable
     }
 
     [Fact]
+    public void The_attendee_version_leaves_out_the_owners_own_sections()
+    {
+        // The shape a kit summary has had since the action test (right-hand, 10 Dec 2026): the gist rides in Purpose,
+        // and "Raised, not committed" and "After the meeting" are the owner's own tracking, never posted.
+        const string summary = """
+            ---
+            date: 2026-11-12
+            title: Weekly sync
+            type: round-table
+            ---
+
+            # Weekly sync
+
+            ## Purpose
+
+            The weekly sync.
+
+            **What we covered:**
+            - The rollout: on track for Monday.
+
+            ## Key points
+
+            **In short:**
+            - The rollout is on track.
+
+            ### The rollout
+
+            - Sam is writing the plan.
+
+            ## Decisions
+
+            - **Decided:** the rollout goes ahead on Monday.
+            - **Working positions:** one plan for both teams (Sam; Alex agreed).
+
+            ## Actions
+
+            - **Sam Jones:** write up the plan (12:30).
+
+            ## Raised, not committed
+
+            - Pat suggested asking the vendor about the licence (20:15).
+
+            ## Open questions
+
+            - Who signs off the comms? (Alex)
+
+            ## After the meeting
+
+            - 13 Nov: Alex set Pat as the owner of the licence question.
+
+            ## Transcript notes
+
+            - **Glossary candidates:** *net box* → NetBox
+
+            """;
+        var text = Share.AttendeeVersion(summary.Replace("\r\n", "\n"), false, "Weekly sync", new DateOnly(2026, 11, 12), "Alex");
+        Assert.Equal(["Purpose", "Decisions", "Actions", "Open questions"],
+            text.Split('\n').Where(l => l.StartsWith("## ", StringComparison.Ordinal)).Select(l => l[3..]));
+        Assert.Contains("**What we covered:**\n- The rollout: on track for Monday.", text);
+        Assert.Contains("- **Working positions:** one plan for both teams (Sam; Alex agreed).", text);
+        foreach (var left in new[] { "Raised, not committed", "licence", "After the meeting", "13 Nov", "Glossary candidates", "In short", "type:" })
+            Assert.DoesNotContain(left, text);
+        var withKeyPoints = Share.AttendeeVersion(summary.Replace("\r\n", "\n"), true, "Weekly sync", new DateOnly(2026, 11, 12), "Alex");
+        Assert.Contains("**In short:**\n- The rollout is on track.\n\n### The rollout\n\n- Sam is writing the plan.\n\n## Decisions", withKeyPoints);
+        Assert.DoesNotContain("Raised, not committed", withKeyPoints);
+        Assert.DoesNotContain("After the meeting", withKeyPoints);
+    }
+
+    [Fact]
     public void Share_summary_previews_then_posts_once_and_records_it()
     {
         Workspace.Write(SummaryPath, Finalised);
