@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using BackgroundTools.Outbound;
+using BackgroundTools.WriteDoor;
 using PyCompat;
 using Tomlyn.Model;
 using WinBackground;
@@ -281,7 +283,9 @@ public static partial class Share
     [GeneratedRegex(@"\b(?:1[-:]2[-:]1|1:1|one[- ]to[- ]one)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OneToOneTitle();
 
-    [GeneratedRegex(@"^data-sensitivity:.*\b(?:chats?|broadcasts?|pre-?reads?)\b", RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    /// <summary>A data-sensitivity line that keeps a summary out of chats: it names chats, broadcasts or pre-reads, or
+    /// (1.13.0) need-to-know, as a draft's line does when the meeting named a need-to-know term (by its alias).</summary>
+    [GeneratedRegex(@"^data-sensitivity:.*(?:\b(?:chats?|broadcasts?|pre-?reads?)\b|\bneed[- ]to[- ]know\b)", RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant)]
     private static partial Regex KeepOutOfChats();
 
     [GeneratedRegex(@"^status:[ \t]*[""']?draft\b", RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant)]
@@ -379,7 +383,7 @@ public static partial class Share
         {
             // Not for a shareable version (1.7.0): it was written for sharing, and reviewed or earned "auto".
             if (sensitivity && KeepOutOfChats().IsMatch(Frontmatter(summary)))
-                reasons.Add("its data-sensitivity line keeps it out of chats, broadcasts or pre-reads");
+                reasons.Add("its data-sensitivity line keeps it out of chats, broadcasts or pre-reads, or names need-to-know");
             if (DraftStatus().IsMatch(Frontmatter(summary)) || summary.Contains("[DRAFT]", StringComparison.Ordinal))
                 reasons.Add("it's still a draft (status: draft or [DRAFT])");
             if (summary.Contains($"**[{config.Owner}]", StringComparison.Ordinal))
@@ -607,6 +611,10 @@ public static partial class Share
     internal static void Raise(Config config, SummariesHost host, Action<string> log, string type, string rel, string title, string kind,
         IReadOnlyList<string> reasons, JsonObject? extra = null)
     {
+        // 1.13.0: nothing raised carries a need-to-know term (a meeting's title, a reason, a preview, a left-out bullet).
+        title = Gates.Redact(config, title);
+        reasons = reasons.Select(r => Gates.Redact(config, r)).ToList();
+        extra = extra is null ? null : (JsonObject)Redacted(config, extra)!;
         log($"{rel}: {kind} " + (type == FailedType ? "not posted" : reasons.Count > 0 ? "held" : "raised for the owner")
             + (reasons.Count > 0 ? ": " + string.Join("; ", reasons) : ""));
         if (config.Review is { } review)
@@ -636,6 +644,15 @@ public static partial class Share
         host.Notify(type == FailedType ? $"A meeting's {what} wasn't posted" : $"A meeting's {what} needs you",
             [title, reasons.Count > 0 ? reasons[0] : "Ready for your OK", $"Log: {config.LogFile}"]);
     }
+
+    /// <summary>A JSON value with every string in it redacted (Gates.Redact).</summary>
+    internal static JsonNode? Redacted(Config config, JsonNode? node) => node switch
+    {
+        JsonObject o => new JsonObject(o.Select(p => KeyValuePair.Create(p.Key, Redacted(config, p.Value)))),
+        JsonArray a => new JsonArray(a.Select(x => Redacted(config, x)).ToArray()),
+        JsonValue v when v.TryGetValue<string>(out var text) => JsonValue.Create(Gates.Redact(config, text)),
+        _ => node?.DeepClone(),
+    };
 
     /// <summary>A message file written for a preview, unless the owner has edited the one written last time (its
     /// fingerprint, kept in the checks state, no longer matches): then it's kept as they left it. Returns whether it
@@ -784,6 +801,7 @@ public static partial class Share
             return;
         IMeetingFinder? finder = null;
         var finderMade = false;
+        WriteDoor? door = null;
         foreach (var file in files.Where(File.Exists))
         {
             string rel;
@@ -825,16 +843,31 @@ public static partial class Share
                 Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript", check.Reasons, command);
                 continue;
             }
+            // 1.13.0: the pause and the outbound guard. An "ask" item is checked by the guard so it says what would
+            // hold the post; an "auto" post goes through the door, and anything held there is raised the same way.
+            door ??= Gates.Door(config, host, log);
             if (rule.Transcript == ShareMode.Ask)
             {
-                var (_, message, _) = TranscriptPost(config, file, check, yes: false);
+                var (_, message, _) = TranscriptPost(config, file, check, yes: false, Actor.Auto, Allowances.None);
+                if (Gates.Findings(door, TranscriptMessage(check, message, Actor.Auto)) is { Count: > 0 } findings)
+                {
+                    Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript", findings, command);
+                    continue;
+                }
                 command["message"] = message;
                 command["preview"] = PyStr.ReadText(message);
                 Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript ready to post", "transcript", [], command);
                 continue;
             }
 
-            var (argv, _, edited) = TranscriptPost(config, file, check, yes: true);
+            var (argv, messageFile, edited) = TranscriptPost(config, file, check, yes: true, Actor.Auto, Allowances.None);
+            var gate = Gates.Check(door, TranscriptMessage(check, messageFile, Actor.Auto), Allowances.None, "transcript post", host.Now(),
+                Gates.ArrivedAt(file));
+            if (!gate.Go)
+            {
+                Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript", gate.Reasons, command);
+                continue;
+            }
             Completed done;
             try
             {
@@ -851,16 +884,43 @@ public static partial class Share
                     ["ready to post, but attaching it needs Files.ReadWrite, which the sign-in doesn't hold yet (teams-post sign-in --files)"], command);
                 continue;
             }
+            if (done.ExitCode == WriteDoor.ExitHeld)
+            {
+                Raise(config, host, log, AskType, rel, $"{title} {Short(check.Date)}: transcript held", "transcript", [TeamsPostHeld], command);
+                continue;
+            }
             if (done.ExitCode != 0)
             {
                 Raise(config, host, log, FailedType, rel, title, "transcript", [$"teams-post exited {done.ExitCode}: {Tail(done)}"]);
                 continue;
             }
+            gate.Pass.Sent();
             var gone = NotSharedWith(done.StandardOutput);
             Recorded(config, file, rel, "transcript", check.Found!.ChatId!, host.Now(), log, edited, "auto", gone);
             log($"{rel}: transcript posted to the meeting's chat ({rule.Why})" + (gone is null ? "" : $"; not shared with: {gone}"));
         }
     }
+
+    /// <summary>Why a post teams-post refused with its exit 2 wasn't sent (1.13.0): its own pause or outbound guard held it,
+    /// or it refused the arguments. Nothing was sent.</summary>
+    internal const string TeamsPostHeld = "teams-post held it (exit 2, nothing sent): its own pause or outbound guard, or it refused the command; see its log";
+
+    /// <summary>The transcript's post as the outbound guard reads it: the message, the file attached, and the attendees
+    /// (the chat's members, as near as the calendar says).</summary>
+    private static OutboundMessage TranscriptMessage(TranscriptCheck check, string messageFile, Actor by) => new()
+    {
+        Tool = Gates.Tool,
+        Channel = "teams-chat",
+        Destination = check.Title,
+        Recipients = Gates.Recipients(check.Found),
+        Body = PyStr.ReadText(messageFile),
+        Attachments = [new OutboundFile { Name = AttachName(check), Path = check.Attach }],
+        By = by,
+    };
+
+    /// <summary>The transcript's name as attached: "&lt;title&gt; &lt;date&gt; transcript.md".</summary>
+    private static string AttachName(TranscriptCheck check) =>
+        SafeName($"{check.Title} {check.Date.ToString("yyyy-MM-dd", En)} transcript{Paths.Suffix(check.Attach)}");
 
     /// <summary>"off", "ask" or "auto".</summary>
     internal static string Lower(ShareMode mode) => mode.ToString().ToLowerInvariant();
@@ -897,16 +957,17 @@ public static partial class Share
     /// <summary>Writes the transcript's one-line message to share_folder (kept as it is if the owner edited the one an
     /// "ask" item showed them) and returns teams-post's command line for the post (the file attached; --yes sends it),
     /// the message file, and whether the owner edited it. Only for a check with no reasons.</summary>
-    private static (List<string> Argv, string Message, bool Edited) TranscriptPost(Config config, string file, TranscriptCheck check, bool yes)
+    private static (List<string> Argv, string Message, bool Edited) TranscriptPost(Config config, string file, TranscriptCheck check, bool yes,
+        Actor by, Allowances allow)
     {
         var message = MessageFile(config, file, "transcript");
         var edited = WriteMessage(config, message, $"Transcript of {check.Title}, {Day(check.Date)}: speech-to-text, so names and terms may be wrong\n");
-        var name = SafeName($"{check.Title} {check.Date.ToString("yyyy-MM-dd", En)} transcript{Paths.Suffix(check.Attach)}");
-        List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", check.Found!.ChatId!, message, "--attach", check.Attach, "--name", name];
+        List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", check.Found!.ChatId!, message, "--attach", check.Attach, "--name", AttachName(check)];
         if (yes)
             argv.Add("--yes");
         if (check.Rule.External)
             argv.Add("--external");
+        argv.AddRange(Gates.TeamsPostFlags(by, allow, yes));
         return (argv, message, edited);
     }
 
@@ -940,8 +1001,10 @@ public static partial class Share
     /// and external attendees hold it back. --external allows them. The same checks, message and record as the hook's;
     /// a hold is said here, not raised. 0: previewed or posted; 1: held back, already posted, or (after --yes) a post
     /// that may have gone; 2: settings or arguments; teams-post's own code otherwise.</summary>
-    public static int TranscriptOnRequest(Config config, string transcriptPath, bool yes, bool external, Action<string> log, SummariesHost host)
+    public static int TranscriptOnRequest(Config config, string transcriptPath, bool yes, bool external, Action<string> log, SummariesHost host,
+        Allowances? allow = null)
     {
+        allow ??= Allowances.None;
         var output = host.Out;
         var file = PyPath.Resolve(transcriptPath);
         if (!File.Exists(file))
@@ -1016,8 +1079,16 @@ public static partial class Share
             : $"On request, with the [[share]] rule that names this meeting: {matched.Why}");
         if (matched is { Transcript: ShareMode.Off })
             output.WriteLine("Note: that rule says transcript = \"off\", so the hook wouldn't post it; it goes because you asked.");
-        var (argv, message, edited) = TranscriptPost(config, file, check, yes);
+        var (argv, message, edited) = TranscriptPost(config, file, check, yes, Actor.Hand, allow);
         output.WriteLine($"The message is {message}{(edited ? ", as you edited it" : "")}; the file attached is {check.Attach}.");
+        // 1.13.0: the pause (a soft one lets a post you run by hand through) and the outbound guard.
+        var gate = Gates.Check(Gates.Door(config, host, log), TranscriptMessage(check, message, Actor.Hand), allow, "transcript post", host.Now());
+        gate.Pass.Say(output);
+        if (!gate.Go)
+        {
+            output.WriteLine($"Held back, not posted ({rel}): nothing sent.");
+            return gate.ExitCode;
+        }
         output.WriteLine();
         Completed done;
         try
@@ -1041,10 +1112,17 @@ public static partial class Share
             log($"{rel}: transcript on request held: no Files.ReadWrite");
             return 1;
         }
+        if (done.ExitCode == WriteDoor.ExitHeld)
+        {
+            output.WriteLine("teams-post held it: nothing sent.");
+            log($"{rel}: transcript on request: {TeamsPostHeld}");
+            return done.ExitCode;
+        }
         if (done.ExitCode != 0)
         {
             if (yes)
             {
+                gate.Pass.Sent();   // it may have gone: an override is recorded
                 output.WriteLine($"teams-post exited {done.ExitCode}: the post may have gone. Look in the meeting's chat before anything else; it isn't retried, and isn't recorded.");
                 log($"{rel}: transcript on request: teams-post exited {done.ExitCode}: {Tail(done)}");
             }
@@ -1055,6 +1133,7 @@ public static partial class Share
             output.WriteLine("Previewed: nothing sent. With --yes it's posted and recorded.");
             return 0;
         }
+        gate.Pass.Sent();
 
         var now = host.Now();
         var gone = NotSharedWith(done.StandardOutput);
@@ -1177,14 +1256,27 @@ public static partial class Share
 
     /// <summary>teams-post's command line for an attendee version (its message file written first, unless the owner
     /// edited the one they were shown), and whether it was edited.</summary>
-    internal static (List<string> Argv, bool Edited) SummaryPost(Config config, SummaryPlan plan, bool yes, Action<string> log)
+    internal static (List<string> Argv, bool Edited) SummaryPost(Config config, SummaryPlan plan, bool yes, Action<string> log, Actor by, Allowances allow)
     {
         var edited = WriteAttendee(config, plan, log);
         List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", plan.Found!.ChatId!, plan.Message];
         if (yes)
             argv.Add("--yes");
+        argv.AddRange(Gates.TeamsPostFlags(by, allow, yes));
         return (argv, edited);
     }
+
+    /// <summary>The attendee version's post as the outbound guard reads it: the message file (as the owner left it) to
+    /// the attendees. Not the summary as a source: the version is copied from it, not it.</summary>
+    internal static OutboundMessage AttendeeMessage(SummaryPlan plan, Actor by) => new()
+    {
+        Tool = Gates.Tool,
+        Channel = "teams-chat",
+        Destination = plan.MeetingTitle,
+        Recipients = Gates.Recipients(plan.Found),
+        Body = PyStr.ReadText(plan.Message),
+        By = by,
+    };
 
     /// <summary>Records an attendee version posted: in the state file and the summary's shared: line. Returns the entry.</summary>
     internal static string RecordSummary(Config config, SummaryInfo info, SummaryPlan plan, bool edited, string by, SummariesHost host, Action<string> log)
@@ -1201,8 +1293,9 @@ public static partial class Share
     /// <summary>share summary: the finalised summary's attendee version, previewed (teams-post without --yes) or, with
     /// yes, posted to the meeting's chat and recorded. 0: previewed, posted, not opted in, or one version per chat (it
     /// says which); 1: held back, already posted, or teams-post refused; teams-post's own code otherwise.</summary>
-    public static int Summary(Config config, string summaryPath, bool yes, Action<string> log, SummariesHost host)
+    public static int Summary(Config config, string summaryPath, bool yes, Action<string> log, SummariesHost host, Allowances? allow = null)
     {
+        allow ??= Allowances.None;
         var output = host.Out;
         summaryPath = PyPath.Resolve(summaryPath);
         if (!File.Exists(summaryPath))
@@ -1238,16 +1331,29 @@ public static partial class Share
             return 1;
         }
 
-        var (argv, edited) = SummaryPost(config, plan, yes, log);
+        var (argv, edited) = SummaryPost(config, plan, yes, log, Actor.Hand, allow);
         output.WriteLine($"Opted in: {rule.Why}");
         output.WriteLine($"The attendee version is {plan.Message}{(edited ? ", as you edited it" : "")}.");
+        // 1.13.0: the pause (a soft one lets a post you run by hand through) and the outbound guard.
+        var gate = Gates.Check(Gates.Door(config, host, log), AttendeeMessage(plan, Actor.Hand), allow, "attendee version post", host.Now());
+        gate.Pass.Say(output);
+        if (!gate.Go)
+        {
+            output.WriteLine($"Held back, not posted ({config.Relative(summaryPath)}): nothing sent.");
+            return gate.ExitCode;
+        }
         output.WriteLine();
         var done = host.RunTool(argv, Paths.Parent(config.Path));
         output.Write(done.StandardOutput);
         if (done.StandardError.Length > 0)
             host.Err.Write(done.StandardError);
+        if (done.ExitCode == WriteDoor.ExitHeld)
+            output.WriteLine("teams-post held it: nothing sent.");
+        else if (yes && done.ExitCode != 0 && done.ExitCode != 3)
+            gate.Pass.Sent();   // it may have gone: an override is recorded
         if (done.ExitCode != 0 || !yes)
             return done.ExitCode;
+        gate.Pass.Sent();
 
         var entry = RecordSummary(config, info, plan, edited, "ask", host, log);
         output.WriteLine($"Recorded in {config.Relative(summaryPath)}: shared: {entry}");

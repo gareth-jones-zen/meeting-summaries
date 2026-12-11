@@ -16,8 +16,9 @@ public static partial class Prompt
         Placeholder().Replace(template.Replace("\r\n", "\n"), m => values[m.Groups[1].Value]);
 
     /// <summary>The prompt for a meeting: transcripts relative to the workspace (posix), and the folder of earlier
-    /// summaries (relative, ending "/"), if there is one.</summary>
-    public static string Build(Config config, IReadOnlyList<string> transcripts, string? previousFolder)
+    /// summaries (relative, ending "/"), if there is one. needToKnow (1.13.0): the outbound guard's block of the
+    /// owner's need-to-know terms (Gates.PromptBlock), after the house rules; empty with none.</summary>
+    public static string Build(Config config, IReadOnlyList<string> transcripts, string? previousFolder, string needToKnow = "")
     {
         var names = transcripts.Select(p => p[(p.LastIndexOf('/') + 1)..]).ToList();
         var text = Format(PromptText.Core, new Dictionary<string, string>
@@ -36,7 +37,8 @@ public static partial class Prompt
             ["ledger"] = config.Ledger is { } ledger
                 ? Format(PromptText.Ledger, new Dictionary<string, string> { ["owner"] = config.Owner, ["ledger"] = config.Relative(ledger) })
                 : "",
-            ["style"] = config.Style.Length > 0 ? Styles.Block("House rules", "House rules", config.Style, config.StyleTiered) : "",
+            ["style"] = (config.Style.Length > 0 ? Styles.Block("House rules", "House rules", config.Style, config.StyleTiered) : "")
+                        + (needToKnow.Length > 0 ? "\n" + needToKnow : ""),
         });
         if (transcripts.Count > 1)
             text += "\n\nThis meeting was split across recordings. Read every part; write one summary for the whole " +

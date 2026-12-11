@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using BackgroundTools.Outbound;
+using BackgroundTools.WriteDoor;
 using PyCompat;
 using WinBackground;
 
@@ -130,6 +132,7 @@ public static class ShareChecks
         }
         var earliest = rules.SelectMany(r => Kinds.Where(k => r.Mode(k) != ShareMode.Off).Select(k => SinceOf(state, r, k))).Min() ?? DateOnly.MaxValue;
         var queued = 0;
+        WriteDoor? door = null;   // 1.13.0: opened when something is to be posted or asked
         foreach (var path in Summaries(config))
         {
             // Cheap first: a summary named for a day before every since isn't read.
@@ -168,7 +171,7 @@ public static class ShareChecks
                 if (candidates.Count == 0 || SinceOf(state, candidates[0], kind) is not { } since || date < since)
                     continue;
                 var done = kind == "summary"
-                    ? AttendeeVersion(config, info, rel, log, host)
+                    ? AttendeeVersion(config, info, rel, log, host, () => door ??= Gates.Door(config, host, log))
                     : ShareableVersion(config, info, rel, candidates, log, host);
                 if (done is null)
                     continue;   // the calendar couldn't be read: the next pass tries again
@@ -238,7 +241,8 @@ public static class ShareChecks
 
     /// <summary>The attendee version: raised ("ask", or held), or posted ("auto"). Returns what was done, or null to
     /// try again next pass.</summary>
-    private static string? AttendeeVersion(Config config, Share.SummaryInfo info, string rel, Action<string> log, SummariesHost host)
+    private static string? AttendeeVersion(Config config, Share.SummaryInfo info, string rel, Action<string> log, SummariesHost host,
+        Func<WriteDoor> door)
     {
         var plan = Share.PlanSummary(config, info, log, host);
         if (plan.NotOptedIn is not null)
@@ -268,11 +272,26 @@ public static class ShareChecks
         if (rule.Summary == ShareMode.Ask)
         {
             Share.WriteAttendee(config, plan, log);
+            // 1.13.0: the item says up front what the outbound guard would hold.
+            if (Gates.Findings(door(), Share.AttendeeMessage(plan, Actor.Auto)) is { Count: > 0 } findings)
+            {
+                Share.Raise(config, host, log, Share.AskType, rel, $"{title}: attendee version held", "summary", findings, extra);
+                return "held";
+            }
             extra["preview"] = PyStr.ReadText(plan.Message);
             Share.Raise(config, host, log, Share.AskType, rel, $"{title}: attendee version ready to post", "summary", [], extra);
             return "asked";
         }
-        var (argv, edited) = Share.SummaryPost(config, plan, yes: true, log);
+        var (argv, edited) = Share.SummaryPost(config, plan, yes: true, log, Actor.Auto, Allowances.None);
+        // 1.13.0: the pause and the outbound guard. Held, it's raised for the owner and recorded as dealt with, so it's
+        // never posted by itself later; a summary finalised while paused is raised the same way, even after it ends.
+        var gate = Gates.Check(door(), Share.AttendeeMessage(plan, Actor.Auto), Allowances.None, "attendee version post", host.Now(),
+            Gates.ArrivedAt(info.Path));
+        if (!gate.Go)
+        {
+            Share.Raise(config, host, log, Share.AskType, rel, $"{title}: attendee version held", "summary", gate.Reasons, extra);
+            return "held";
+        }
         Completed done;
         try
         {
@@ -283,12 +302,18 @@ public static class ShareChecks
             Share.Raise(config, host, log, Share.FailedType, rel, title, "summary", [$"teams-post couldn't be run, or didn't finish: {error.Message}; it may have gone"]);
             return "failed";
         }
+        if (done.ExitCode == WriteDoor.ExitHeld)
+        {
+            Share.Raise(config, host, log, Share.AskType, rel, $"{title}: attendee version held", "summary", [Share.TeamsPostHeld], extra);
+            return "held";
+        }
         if (done.ExitCode != 0)
         {
             Share.Raise(config, host, log, Share.FailedType, rel, title, "summary",
                 [$"teams-post exited {done.ExitCode}: {PyStr.Tail(PyStr.Strip(done.StandardError + "\n" + done.StandardOutput), 400)}"]);
             return "failed";
         }
+        gate.Pass.Sent();
         Share.RecordSummary(config, info, plan, edited, "auto", host, log);
         return "posted";
     }

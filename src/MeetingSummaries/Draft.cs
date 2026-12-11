@@ -288,7 +288,9 @@ public static partial class Draft
         var rel = every.Select(config.Relative).ToList();
         var folder = Paths.Parent(SummaryPath(config, transcript));
         var previous = Directory.Exists(folder) || File.Exists(folder) ? config.Relative(folder) + "/" : null;
-        var prompt = Prompt.Build(config, rel, previous);
+        // 1.13.0: the owner's need-to-know terms, after the house rules, so the draft's data-sensitivity line can name
+        // their aliases; tiers that won't read stop the draft (ConfigError).
+        var prompt = Prompt.Build(config, rel, previous, Gates.PromptBlock(config, BackgroundTools.Outbound.PromptUse.Summary));
         if (earlier is not null)
             prompt += $"\n\n{config.Relative(target)} is an earlier draft from only some of these parts, and this draft replaces "
                       + "it: draft from the transcripts, not from it.";

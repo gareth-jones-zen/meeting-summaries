@@ -12,6 +12,8 @@
     <ProjectReference Include="$(BackgroundToolsLib)src\Frontmatter\Frontmatter.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\RepoCommit\RepoCommit.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\Tiers\Tiers.csproj" />
+    <!-- 1.13.0: the pause and the outbound guard (with Outbound, ActivityJournal and ReviewQueue). -->
+    <ProjectReference Include="$(BackgroundToolsLib)src\WriteDoor\WriteDoor.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="MeetingSummaries.Tests" />

@@ -53,6 +53,10 @@ public sealed class ConfigError(string message, bool missing = false) : Exceptio
 ///     org_domains = ["example.com"]     # an attendee outside these is external
 ///     share_name = "Alex"               # the summary's footer: "by Alex's assistant, checked by Alex"
 ///     login_hint, tenant, msal_cache, graph_scopes   # signing in to read the calendar (with [[share]] only)
+///     pause_file = "%EA_LOCAL%/pause.json"   # optional (1.13.0; usually from the base): the pause every post checks
+///     journal_file = "..."              # optional (1.13.0; usually from the base): where an override by hand is recorded
+///     The outbound guard's tiers (outbound-guard-kit.toml, any outbound-guard-&lt;org&gt;.toml, outbound-guard.toml)
+///     are read from this file's folder (1.13.0).
 ///
 /// Paths may use ~ and %VARIABLES%.</summary>
 public sealed class Config
@@ -65,6 +69,7 @@ public sealed class Config
         "share", "never_terms", "share_name", "org_domains", "teams_post", "share_state", "share_folder",
         "login_hint", "tenant", "msal_cache", "graph_scopes",
         "share_style", "shareable_folder", "shareable_message", "pdf", Settling.SettingName, "git",
+        WinBackground.Pause.SettingName, "journal_file",
     ];
 
     public const string Template = """
@@ -77,6 +82,21 @@ public sealed class Config
         """;
 
     public required string Path { get; init; }
+
+    /// <summary>The settings file's folder: where the outbound guard's tiers are (1.13.0).</summary>
+    public string Folder => Paths.Parent(Path);
+
+    /// <summary>pause_file (1.13.0, usually from the base): the pause every post checks first. Null: never paused.</summary>
+    public string? PauseFile { get; init; }
+
+    /// <summary>journal_file (1.13.0, usually from the base): the activity journal an override by hand is recorded in.
+    /// Null: overrides are only logged.</summary>
+    public string? JournalFile { get; init; }
+
+    private Gates.GuardLoad? guarding;
+
+    /// <summary>The outbound guard's tiers, read once, for the prompts' need-to-know block and redaction.</summary>
+    internal Gates.GuardLoad Guarding => guarding ??= Gates.Load(Folder);
     public required string Workspace { get; init; }
     public string Model { get; init; } = "opus";
     public string Owner { get; init; } = "You";
@@ -254,6 +274,9 @@ public sealed class Config
                 raise.Add(new RaiseRule(match, type, sweep, rule.TryGetValue("note", out var n) ? Str(n) : null));
             }
         }
+        string? OptionalPath(string key) => raw.TryGetValue(key, out var v)
+            ? v is string text ? text.Trim().Length == 0 ? null : PathValue(text, folder, env) : throw new ConfigError($"{full}: {key} should be a path")
+            : null;
         var owner = Text("owner", "You");
         var sharing = ShareSettings.Read(raw, full, value => PathValue(value, folder, env), env, owner,
             System.IO.Path.Combine(env("LOCALAPPDATA") ?? PyPath.Home(env), "meeting-summaries"), value => PathValue(value, workspace, env));
@@ -292,6 +315,8 @@ public sealed class Config
             AfterDraft = List("after_draft", []),
             TimeoutMinutes = raw.TryGetValue("timeout_minutes", out var t) ? Int(t) : 30,
             Dictation = raw.TryGetValue("dictation", out var d) ? List("dictation", []).Select(PyStr.Lower).ToList() : null,
+            PauseFile = OptionalPath(WinBackground.Pause.SettingName),
+            JournalFile = OptionalPath("journal_file"),
         };
         if (config.TemplateFile is { } template && !File.Exists(template))
             throw new ConfigError($"template in {full} names a file that isn't there: {template}");

@@ -97,7 +97,7 @@ public sealed class Workspace : IDisposable
     /// <summary>A workspace whose settings are refused throws ConfigError, and a constructor that throws gives nobody an
     /// object to dispose: so it deletes its own folder before the exception leaves. dir: a folder that doesn't exist
     /// yet, for a test that checks what's left (else a new one from TestTemp).</summary>
-    public Workspace(string extraSettings = "", string? dir = null)
+    public Workspace(string extraSettings = "", string? dir = null, bool withoutGuard = false)
     {
         Dir = PyPath.Resolve(dir ?? TestTemp.NewFolder("ws"));
         try
@@ -106,6 +106,10 @@ public sealed class Workspace : IDisposable
             Write(TranscriptPath, Transcript);
             Write(Ledger, LedgerText);
             Write(Path.Combine(Dir, "style.md"), "- British English.");
+            // 1.13.0: the outbound guard's kit tier, as the kit installs it beside the settings (without it every post is
+            // held, failing closed). withoutGuard: a test of that.
+            if (!withoutGuard)
+                Write(Path.Combine(Dir, "outbound-guard-kit.toml"), BackgroundTools.Outbound.OutboundGuard.KitTierText);
             Write(Path.Combine(Dir, "config.toml"),
                 "workspace = \"work\"\nowner = \"Owner\"\nstyle = \"style.md\"\nledger = \"ledger.md\"\n" +
                 "include = [\"meetings/**\"]\nexclude = [\"**/private/**\"]\nlog_file = \"log.txt\"\n" + extraSettings);

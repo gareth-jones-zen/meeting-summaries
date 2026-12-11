@@ -76,6 +76,8 @@ include = ["**"]                     # which transcripts the hook drafts
 exclude = ["**/one-to-ones/**"]      # and which it never does
 after_draft = ["powershell", "-File", "x.ps1"]   # optional: run after each draft, with a JSON report on stdin
 settle_minutes = 5                   # optional (1.8.0; usually from the base): check-shares' quiet retries after a wake
+pause_file = "%EA_LOCAL%/pause.json" # optional (1.13.0; usually from the base): the pause every post checks first
+journal_file = "%EA_LOCAL%/journal.jsonl"   # optional (1.13.0; usually from the base): where an override by hand is recorded
 
 [review]                             # optional: note each draft in a review queue (see below)
 file = "%LOCALAPPDATA%/my-tools/review.json"
@@ -247,8 +249,8 @@ rule and no ask, nothing happens, and nothing signs in.
 
 ```toml
 teams_post = ['%LOCALAPPDATA%/Programs/teams-post/teams-post.exe', '--config', 'teams-post.toml']   # run from this file's folder
-never_terms = ['\bproject\s+x\b']     # regular expressions (case ignored): anything containing one is never posted
-org_domains = ["example.com"]         # an attendee at any other domain is external
+never_terms = ['\bproject\s+x\b']     # regular expressions (case ignored): anything containing one is never posted (superseded by the outbound guard's terms, below)
+org_domains = ["example.com"]         # an attendee at any other domain is external; also the outbound guard's inside
 share_name = "Alex"                   # the summary's footer (default: owner)
 share_state = "..."                   # optional: what was posted (default %LOCALAPPDATA%\meeting-summaries\shared.json)
 share_folder = "..."                  # optional: transcripts' and shareable versions' messages (default %LOCALAPPDATA%\meeting-summaries\share)
@@ -285,11 +287,14 @@ Whatever a rule says, a post is held back when:
 - **it's a 1:1**: two people in the calendar event, or a title such as "1-2-1", "1:1" or "one to one";
 - **the transcript or summary is under `team/` or `me/`** (where the right-hand kit keeps personnel records);
 - **a `never_terms` pattern matches** the transcript, or the summary or its attendee version;
-- for the summary: **its `data-sensitivity:` line keeps it out of chats, broadcasts or pre-reads**, it's **still a
-  draft** (`status: draft` or `[DRAFT]`), or it **still has `[owner]` questions**;
+- for the summary: **its `data-sensitivity:` line keeps it out of chats, broadcasts or pre-reads, or names
+  `need-to-know`** (as a draft's does when the meeting named a need-to-know term), it's **still a draft** (`status:
+  draft` or `[DRAFT]`), or it **still has `[owner]` questions**;
 - **someone invited is external** (an email outside `org_domains`, or `org_domains` not set), unless `external = true`;
 - **the meeting isn't in the calendar**, or **its chat can't be found**;
 - for the transcript: **teams-post can't attach it** because the sign-in doesn't hold Files.ReadWrite (its exit 3).
+
+Then the write door's own two checks, the pause and the outbound guard (below), on what's about to go.
 
 A transcript the hook holds is raised as a **`share/ask`** item with its reasons (1.7.0; **`share/held`** before it) in `[review]`'s queue (`path`, `title`, `kind`, `reasons`); with
 no queue, a notification. A never_terms match is named by its index, never by the term. If teams-post fails for any
@@ -318,8 +323,9 @@ meeting-summaries share summary meetings/weekly-sync/summaries/2026-11-12.md    
 meeting-summaries share summary meetings/weekly-sync/summaries/2026-11-12.md --yes    # posts it, and records it
 ```
 
-Exit codes: 0 previewed, posted, or not opted in (it says "Not opted in"); 1 held back, already posted, or teams-post
-refused; 2 settings or arguments; otherwise teams-post's own. teams-post runs from this settings file's folder with its
+Exit codes: 0 previewed, posted, or not opted in (it says "Not opted in"); 1 held back by a hard stop, already posted,
+or teams-post refused; 2 settings or arguments, or held at the write door (paused, or the outbound guard): nothing sent;
+otherwise teams-post's own. teams-post runs from this settings file's folder with its
 input closed, so it never opens a browser to sign in.
 
 ### A transcript on request: `share transcript` (1.6.0)
@@ -360,8 +366,9 @@ With `--yes`, teams-post's report is followed by `Recorded in share_state and in
 posted`, a line per reason), with nothing raised in the queue and no notification. **If teams-post fails after
 `--yes`, the post may have gone**: it says so, and nothing is retried or recorded, so look in the chat first.
 
-Exit codes: 0 previewed or posted; 1 held back, already posted, or teams-post refused or failed (after `--yes`, the
-post may have gone); 2 settings or arguments; otherwise teams-post's own.
+Exit codes: 0 previewed or posted; 1 held back by a hard stop, already posted, or teams-post refused or failed (after
+`--yes`, the post may have gone); 2 settings or arguments, or held at the write door: nothing sent; otherwise
+teams-post's own.
 
 ## Off, ask or auto; the 15-minute check; shareable versions (1.7.0)
 
@@ -458,8 +465,9 @@ meeting-summaries shareable meetings/ad-hoc/summaries/2026-11-30-MCP.md --raise 
   `## Key points` (6 to 8 one-line bullets, the last "Next"), then `## In more detail` ("Where we landed", "Next steps"
   from the summary's Actions, "Open questions"). No frontmatter, owner questions, transcript notes, or "Raised, not
   committed" and "After the meeting" sections (the owner's own tracking; 1.11.0). **Never overwritten**: move it aside to draft again. With `[git]`, committed as drafted (1.9.0, below).
-- **What it left out and why** (with the rule applied), the quote check and any `never_terms` match go in the output
-  and the item (`left_out`, `check`, `to`, `copy_to`, `command`), **never in the file**.
+- **What it left out and why** (with the rule applied), the quote check, any `never_terms` match and what the outbound
+  guard would hold go in the output and the item (`left_out`, `check`, `to`, `copy_to`, `command`), **never in the
+  file**, with any need-to-know term redacted to its alias.
 - **On `"auto"`**, a draft whose quotes all match and with no need-to-know term has `[DRAFT]` taken off and is posted;
   otherwise it's raised with the reasons.
 
@@ -472,6 +480,7 @@ meeting-summaries share shareable <file>... --yes               # posts, copies 
     --message FILE     the message, instead of shareable_message
     --copy-to DIR      copy it there too, instead of shareable_copy_to
     --external         allow a meeting with external attendees (as share transcript's)
+    --allow-term ALIAS, --allow ID   with --yes: post despite one outbound guard finding (see "The pause and the outbound guard")
 ```
 
 - **Needs** [teams-post](https://github.com/gareth-jones-zen/teams-post) **0.6.0 or later** (several files a post) and doc-filer's `pdf` (the `pdf` setting).
@@ -487,6 +496,9 @@ meeting-summaries share shareable <file>... --yes               # posts, copies 
 - **Hard stops**: a 1:1, `team/` or `me/`, a `never_terms` match in it or its summary, external attendees (unless the
   rule or `--external` allows them), the summary not finalised, the meeting not in the calendar. **The summary's
   `data-sensitivity:` line doesn't stop it**: it was written to be shared, and reviewed (or earned `"auto"`).
+- **Then the write door, for every chat and the copy before anything goes**: held for any of them, nothing is posted or
+  copied (exit 2). The PDF goes to teams-post with `--source <the markdown>`, so its guard reads the text the PDF was
+  made from.
 - **Recorded per chat and copy**, in `share_state` and the summary's `shared:` line:
   `shared: [transcript 2026-12-01 10:02, shareable meeting 2026-12-01 14:34, shareable leadership 2026-12-01 14:34, shareable copy 2026-12-01 14:34]`.
   **Never twice to the same chat**: a rerun posts only the missing ones.
@@ -535,6 +547,67 @@ A summary draft's frontmatter is repaired before it's written ([background-tools
 `Frontmatter`): a line YAML can't read (a `: ` in a value, say) is quoted and the log says which; anything it can't fix
 is put to the reviewer as a `[Noted]` bullet. The `shared:` line is written the same way, so an entry with a comma or
 a colon in it is quoted.
+
+## The pause and the outbound guard (1.13.0)
+
+**Every post goes through one write door first**, right before teams-post is run (and before a shareable version is
+copied to `shareable_copy_to`), after the hard stops: background-tools-lib's `WriteDoor`, which reads **the pause**,
+then runs **the outbound guard** on the exact message and files about to go. Drafting, raising items, the review queue,
+commits and the calendar reads carry on whatever either says.
+
+| Post | Who | Paused (soft) | Paused hard, or the pause file won't read | The guard finds something |
+|---|---|---|---|---|
+| The hook's transcript post (`transcript = "auto"`) | unattended | held: a `share/ask` item with the reason, and the door's `pause/held` count | held, the same | held: a `share/ask` item naming each finding by alias or id |
+| check-shares' attendee version (`summary = "auto"`) | unattended | the same; recorded as dealt with | the same | the same |
+| A shareable version's post and copy on `"auto"` (`shareable ... --raise`) | unattended | held: its `share/shareable-draft` item says why | the same | the same |
+| `share transcript`, `share summary`, `share shareable` | by hand | goes, saying "this goes because you ran it by hand" | refused: exit 2, nothing sent (`right-hand resume` first) | refused: exit 2, each finding masked with the flag that overrides it |
+
+- **Held, raised, not replayed.** An unattended post the door holds becomes an item for you, never a silent skip, and
+  check-shares records it as dealt with, so nothing is posted by itself when the pause ends: post it by hand from the
+  item's `command`. **Something that arrived while paused is raised, never posted by itself, even after the pause has
+  ended**: a transcript filed (its file's time) or a summary finalised (the summary's file time) inside a pause window
+  (the pause file keeps 90 days of them).
+- **"ask" items are checked by the guard as they're raised**, so an item says up front what would hold the post
+  (`outbound guard: need-to-know code name A (body line 3)`) instead of offering a preview that can't go.
+- **Overrides are by hand, per post, with `--yes`**: `--allow-term "code name A"` (a need-to-know term, by its alias)
+  and `--allow <id>` (`secret-1`, `personnel-2`, `draft`, `unread:pack.pdf`, ...), each repeatable, on any of the three
+  `share` commands. Each one is a journal line (`what = "override"`, `by = "hand"`, the finding's label, a SHA-256 of
+  what was sent) and a log line. They're passed on to teams-post, which checks again. Settings can't hold one, and an
+  unattended post never gets one.
+- **What it reads:** the message as it will go (the attendee version's file as you left it; the transcript's one line;
+  the shareable version's message), the transcript attached, the shareable version's PDF through its markdown, and the
+  attendees' addresses for the guard's profile (inside `org_domains`: internal; anyone else, or a teams-post target
+  whose members aren't known here: external).
+- **teams-post is told who's posting**: an unattended post adds `--by auto` (so teams-post's own door holds it too); a
+  post by hand passes your `--allow-term` and `--allow` on. teams-post's exit 2 (it held the post, nothing sent) is a
+  `share/ask` item, not a `share/failed` one. **This needs a teams-post that takes `--by`, `--allow-term`, `--allow` and
+  `--source`** (the version on the same write door).
+
+**Settings.** `pause_file` (top level, usually from the base: `%EA_LOCAL%\pause.json`, which `right-hand pause`
+writes; not set: never paused); `journal_file` (top level, usually from the base; not set: overrides are only logged);
+`org_domains` (above). **The guard's tiers are read from the settings file's folder**: `outbound-guard-kit.toml` (the
+kit's, required: without it every post is held; the right-hand kit puts it there, and outside the kit it's
+background-tools-lib's `src/Outbound/outbound-guard-kit.toml`), any `outbound-guard-<org>.toml` (an organisation's layer), then
+`outbound-guard.toml` (your own terms, aliases, heard forms and extra markers). A tier that's there but won't read holds
+every post and stops drafting, saying which file, never what's in it.
+
+**The drafting prompts get the need-to-know terms.** Both the summary's and the shareable version's prompt end their
+rules with a short block from the guard's tiers: each term, how transcripts mis-hear it (`heard`), and its alias
+(never its `patterns`), then one line for the use. A summary's draft writes `data-sensitivity: need-to-know (code name
+A)`, by alias, when the meeting names one (and that line holds the attendee version), and flags a possible new
+mis-hearing as a **[Noted]** bullet for you to add to `outbound-guard.toml`; a shareable version never writes them and
+names what it left out by alias. With no terms there's no block, and the prompts are exactly as before.
+
+**Nothing the tool prints, logs or raises carries a term**: the console, the log, review items, notifications and the
+error lines that quote Claude's reply have each term (and heard form, and pattern match) replaced by `[alias]`. The
+summary draft itself is your record and keeps the words; the prompt sent to Claude has them, as it must.
+
+**`never_terms` is still read** as an extra hard stop beside the guard, for this release; move them into
+`outbound-guard.toml` as terms with aliases.
+
+```
+meeting-summaries capabilities      # pause, outbound-guard: one a line, for right-hand pause status
+```
 
 ## The queue
 

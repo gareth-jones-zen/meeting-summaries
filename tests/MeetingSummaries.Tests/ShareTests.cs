@@ -173,7 +173,7 @@ public sealed class ShareTests : IDisposable
         Assert.Equal(0, Hook());
         var (argv, cwd) = Assert.Single(ws.ToolRuns);
         Assert.Equal(["C:/tools/teams-post.exe", "--config", "teams-post.toml", "post", "--chat", Chat, MessagePath("transcript"),
-            "--attach", TranscriptPath, "--name", "Weekly sync 2026-11-12 transcript.md", "--yes"], argv);
+            "--attach", TranscriptPath, "--name", "Weekly sync 2026-11-12 transcript.md", "--yes", "--by", "auto"], argv);   // 1.13.0: unattended
         Assert.Equal(ws.Dir, cwd);
         Assert.Equal("Transcript of Weekly sync, 12 Nov 2026: speech-to-text, so names and terms may be wrong\n",
             Workspace.Read(MessagePath("transcript")));
@@ -257,7 +257,7 @@ public sealed class ShareTests : IDisposable
         Workspace.Write(Path.Combine(open.Work, "meetings", "weekly-sync", "2026-11-12.md"), TranscriptText);
         open.Meetings.Answer = Meeting(Chat, "sam.jones@example.com", "guest@partner.example.org");
         Assert.Equal(0, Hook(open, Path.Combine(open.Work, "meetings", "weekly-sync", "2026-11-12.md")));
-        Assert.Equal("--external", Assert.Single(open.ToolRuns).Argv[^1]);
+        Assert.Contains("--external", Assert.Single(open.ToolRuns).Argv);
     }
 
     [Theory]

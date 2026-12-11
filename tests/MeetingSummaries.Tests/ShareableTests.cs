@@ -268,7 +268,7 @@ public sealed class ShareableTests : IDisposable
         Assert.Equal(0, Run(ws, "check-shares").Code);
         var post = Assert.Single(Posts(ws));
         Assert.Equal(["post", "--chat", Chat], post.Skip(3).Take(3));
-        Assert.Equal("--yes", post[^1]);
+        Assert.Equal(["--yes", "--by", "auto"], post.TakeLast(3));   // 1.13.0: teams-post holds it too under a soft pause
         Assert.Equal(["summary 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(Summary(ws))));
         var record = Assert.Single(Share.LoadState(ws.Config));
         Assert.Equal(("summary", false, "auto"), (record.Kind, record.Edited, record.By));
@@ -283,7 +283,7 @@ public sealed class ShareableTests : IDisposable
         Assert.Empty(Posts(ws));
         var item = Assert.Single(Items(ws, Share.AskType));
         Assert.Equal("Weekly sync 12 Nov: attendee version held", (string?)item["title"]);
-        Assert.Contains("its data-sensitivity line keeps it out of chats, broadcasts or pre-reads",
+        Assert.Contains("its data-sensitivity line keeps it out of chats, broadcasts or pre-reads, or names need-to-know",
             item["reasons"]!.AsArray().Select(r => (string)r!));
     }
 
@@ -484,6 +484,7 @@ public sealed class ShareableTests : IDisposable
         Assert.Equal("Hi all, a summary of The rollout: on track for Monday (12 Nov 2026), with a TL;DR at the top; PDF and Markdown attached.\n",
             Workspace.Read(message));
         Assert.Equal(["--attach", Path.ChangeExtension(ShareablePath(ws), ".pdf"), "--name", "The rollout- on track for Monday - summary.pdf",
+            "--source", ShareablePath(ws),   // 1.13.0: what teams-post's guard reads in the PDF's place
             "--attach", ShareablePath(ws), "--name", "The rollout- on track for Monday - summary.md", "--yes"], post.Skip(7));
         Assert.Equal(["shareable meeting 2026-11-12 09:30", "shareable leadership 2026-11-12 09:30"], Share.SharedEntries(Workspace.Read(Summary(ws))));
         Assert.Equal([false, false], Share.LoadState(ws.Config).Select(r => r.Edited));

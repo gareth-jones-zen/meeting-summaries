@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using BackgroundTools.Outbound;
+using BackgroundTools.WriteDoor;
 using ClaudeHeadless;
 using PyCompat;
 using Tomlyn.Model;
@@ -93,7 +95,9 @@ public static partial class Shareable
         nothing). No preamble, no code fences, no commentary.
         """;
 
-    /// <summary>The drafting prompt: the tool's shape, then the owner's share_style, which wins where they differ.</summary>
+    /// <summary>The drafting prompt: the tool's shape, then the owner's share_style, which wins where they differ, then
+    /// (1.13.0) the outbound guard's block of the owner's need-to-know terms: never to be written in a shareable version,
+    /// and named by alias in what it left out. Tiers that won't read stop the draft (ConfigError).</summary>
     public static string Prompt(Config config, string summaryRel, IReadOnlyList<string> transcriptRels)
     {
         var values = new Dictionary<string, string>
@@ -105,7 +109,8 @@ public static partial class Shareable
                 : "",
             ["context"] = config.Context.Count > 0 ? $"Also read, for who people are and their roles: {string.Join(", ", config.Context)}.\n" : "",
             ["ledger"] = config.Ledger is { } ledger ? $"The Settled answers in {config.Relative(ledger)} are {config.Owner}'s own: treat them as fact.\n" : "",
-            ["style"] = config.ShareStyle is { } style ? ShareStyleBlock(style) : "",
+            ["style"] = (config.ShareStyle is { } style ? ShareStyleBlock(style) : "")
+                        + (Gates.PromptBlock(config, PromptUse.Shareable) is { Length: > 0 } block ? "\n" + block : ""),
         };
         return Regex.Replace(PromptText.Replace("\r\n", "\n"), @"\{(\w+)\}", m => values.TryGetValue(m.Groups[1].Value, out var v) ? v : m.Value);
     }
@@ -224,6 +229,11 @@ public static partial class Shareable
         var doubts = QuoteDoubts(text, summaryPath, info.Text, out var checkSaid);
         var terms = config.Sharing.NeverTerms.Select((t, i) => (t, i)).Where(x => x.t.IsMatch(text))
             .Select(x => $"a need-to-know term appears in it (never_terms[{x.i}])").ToList();
+        // 1.13.0: the outbound guard on the version as it would go ([DRAFT] off), to anyone: what it would hold.
+        terms.AddRange(Gates.Findings(Gates.Door(config, host, log), new OutboundMessage
+        {
+            Tool = Gates.Tool, Channel = "teams-chat", Body = ReplaceFirst(text, "# [DRAFT] ", "# "), By = Actor.Auto,
+        }));
         Directory.CreateDirectory(Paths.Parent(target));
         PyStr.WriteText(target, text);
         ShareChecks.Update(config, s => s.Drafts[target] = ShareChecks.Fingerprint(text));
@@ -254,7 +264,7 @@ public static partial class Shareable
         if (rule is { Shareable: ShareMode.Auto } && held.Count == 0)
         {
             PyStr.WriteText(target, ReplaceFirst(text, "# [DRAFT] ", "# "));
-            var (code, problems) = PostAll(config, [target], [], null, null, false, true, "auto", log, host, TextWriter.Null);
+            var (code, problems) = PostAll(config, [target], [], null, null, false, true, "auto", log, host, TextWriter.Null, Allowances.None);
             if (code == 0)
                 return 0;
             held.AddRange(problems.Count > 0 ? problems : [$"share shareable exited {code}"]);
@@ -326,11 +336,29 @@ public static partial class Shareable
     /// --to), one post per chat, and copies them (shareable_copy_to, or --copy-to). Returns the exit code: 0 previewed
     /// or posted; 1 held, refused or failed (something may have gone; it says what); 2 settings or arguments.</summary>
     public static int Post(Config config, IReadOnlyList<string> files, IReadOnlyList<string> to, string? messageFile, string? copyTo, bool external,
-        bool yes, Action<string> log, SummariesHost host) =>
-        PostAll(config, files, to, messageFile, copyTo, external, yes, "ask", log, host, host.Out).Code;
+        bool yes, Action<string> log, SummariesHost host, Allowances? allow = null) =>
+        PostAll(config, files, to, messageFile, copyTo, external, yes, "ask", log, host, host.Out, allow ?? Allowances.None).Code;
+
+    /// <summary>A post (or the copy) as the outbound guard reads it: the message, and each version's PDF (read through
+    /// its markdown, the file it was made from) and markdown. Recipients null: not known, so checked as external.</summary>
+    private static OutboundMessage Outgoing(IReadOnlyList<Piece> pieces, string? message, string destination, IReadOnlyList<string>? recipients,
+        Actor by) => new()
+    {
+        Tool = Gates.Tool,
+        Channel = "teams-chat",
+        Destination = destination,
+        Recipients = recipients,
+        Body = message,
+        Attachments = pieces.SelectMany(p => new[]
+        {
+            new OutboundFile { Name = Share.SafeName($"{p.Title} - summary.pdf"), Path = p.Pdf, Source = p.File },
+            new OutboundFile { Name = Share.SafeName($"{p.Title} - summary.md"), Path = p.File },
+        }).ToList(),
+        By = by,
+    };
 
     private static (int Code, List<string> Problems) PostAll(Config config, IReadOnlyList<string> files, IReadOnlyList<string> to, string? messageFile,
-        string? copyTo, bool external, bool yes, string by, Action<string> log, SummariesHost host, TextWriter output)
+        string? copyTo, bool external, bool yes, string by, Action<string> log, SummariesHost host, TextWriter output, Allowances allow)
     {
         var problems = new List<string>();
         (int, List<string>) Fail(int code, string line)
@@ -440,6 +468,13 @@ public static partial class Shareable
         var stamp = host.Now().ToString("yyyy-MM-dd HH:mm", En);
         var posted = 0;
 
+        // 1.13.0: the pause and the outbound guard, for every chat and the copy, before anything goes: held anywhere,
+        // nothing is posted or copied (exit 2). By hand, a soft pause lets it through and --allow-term / --allow
+        // override a finding; unattended ("auto"), a summary finalised while paused is raised, never posted by itself.
+        var actor = by == "auto" ? Actor.Auto : Actor.Hand;
+        var door = Gates.Door(config, host, log);
+        var arrived = actor == Actor.Auto ? pieces.Select(p => Gates.ArrivedAt(p.Info.Path)).Max() : null;
+        var sends = new List<(string Name, string Chat, string MessagePath, Gates.Gate Gate)>();
         foreach (var name in chats)
         {
             if (Already(config, pieces, name) is { } already)
@@ -447,12 +482,13 @@ public static partial class Shareable
                 output.WriteLine($"Already posted to {name} ({already}). Not posted again.");
                 continue;
             }
-            var chat = name.Equals(Share.MeetingChat, StringComparison.OrdinalIgnoreCase) ? pieces[0].Found?.ChatId
+            var meetingChat = name.Equals(Share.MeetingChat, StringComparison.OrdinalIgnoreCase);
+            var chat = meetingChat ? pieces[0].Found?.ChatId
                 : name.StartsWith("19:", StringComparison.Ordinal) ? name
                 : TargetChat(config, name);
             if (chat is null)
             {
-                var why = name.Equals(Share.MeetingChat, StringComparison.OrdinalIgnoreCase)
+                var why = meetingChat
                     ? "the meeting's Teams chat couldn't be found"
                     : $"no teams-post target named \"{name}\" (a [target.{name}] with its chat in teams-post's settings)";
                 output.WriteLine($"Held back, not posted to {name}: {why}.");
@@ -463,15 +499,40 @@ public static partial class Shareable
                 Share.SafeName($"{Share.SeriesOf(pieces[0].Info.Transcript)}-{Paths.Stem(pieces[0].File)}-shareable-{name.Replace(':', '-')}.md"));
             Directory.CreateDirectory(Paths.Parent(messagePath));
             PyStr.WriteText(messagePath, message);
+            // The meeting's own chat is its attendees; a target's members aren't known here, so it's checked as external
+            // (teams-post checks again with the chat's members).
+            var send = Outgoing(pieces, message, name, meetingChat ? Gates.Recipients(pieces[0].Found) : null, actor);
+            sends.Add((name, chat, messagePath, Gates.Check(door, send, allow, "shareable post", host.Now(), arrived)));
+        }
+        var copies = copy is null ? []
+            : pieces.Where(p => !Share.SharedEntries(PyStr.ReadText(p.Info.Path)).Any(e => e.StartsWith("shareable copy ", StringComparison.Ordinal))).ToList();
+        Gates.Gate? copyGate = copies.Count > 0
+            ? Gates.Check(door, Outgoing(copies, null, copy!, null, actor) with { Channel = "copy" }, allow, "shareable copy", host.Now(), arrived)
+            : null;
+        var held = sends.Select(s => s.Gate).Append(copyGate).OfType<Gates.Gate>().Where(g => !g.Go).ToList();
+        if (held.Count > 0)
+        {
+            foreach (var gate in held.DistinctBy(g => string.Join("\n", g.Pass.Lines)))
+                gate.Pass.Say(output);
+            foreach (var reason in held.SelectMany(g => g.Reasons).Distinct(StringComparer.Ordinal))
+                problems.Add(reason);
+            output.WriteLine("Held back at the write door: nothing posted or copied.");
+            return (WriteDoor.ExitHeld, problems);
+        }
+
+        foreach (var (name, chat, messagePath, gate) in sends)
+        {
             List<string> argv = [.. config.Sharing.TeamsPost, "post", "--chat", chat, messagePath];
             foreach (var p in pieces)
-                argv.AddRange(["--attach", p.Pdf, "--name", Share.SafeName($"{p.Title} - summary.pdf"),
+                argv.AddRange(["--attach", p.Pdf, "--name", Share.SafeName($"{p.Title} - summary.pdf"), "--source", p.File,
                     "--attach", p.File, "--name", Share.SafeName($"{p.Title} - summary.md")]);
             if (allowExternal)
                 argv.Add("--external");
             if (yes)
                 argv.Add("--yes");
+            argv.AddRange(Gates.TeamsPostFlags(actor, allow, yes));
             output.WriteLine($"To {name}:");
+            gate.Pass.Say(output);
             Completed done;
             try
             {
@@ -481,7 +542,10 @@ public static partial class Shareable
             {
                 output.WriteLine($"teams-post couldn't be run, or didn't finish: {error.Message}");
                 if (yes)
+                {
+                    gate.Pass.Sent();   // it may have gone: an override is recorded
                     output.WriteLine($"If it started, the post to {name} may have gone: look in the chat before anything else. Not retried, and not recorded.");
+                }
                 problems.Add($"{name}: teams-post failed ({error.Message}); it may have gone");
                 continue;
             }
@@ -494,15 +558,25 @@ public static partial class Shareable
                 problems.Add($"{name}: attaching needs Files.ReadWrite (teams-post sign-in --files)");
                 continue;
             }
+            if (done.ExitCode == WriteDoor.ExitHeld)
+            {
+                output.WriteLine($"Held back, not posted to {name}: teams-post held it (nothing sent).");
+                problems.Add($"{name}: {Share.TeamsPostHeld}");
+                continue;
+            }
             if (done.ExitCode != 0)
             {
                 if (yes)
+                {
+                    gate.Pass.Sent();
                     output.WriteLine($"teams-post exited {done.ExitCode}: the post to {name} may have gone. Look in the chat before anything else; it isn't retried, and isn't recorded.");
+                }
                 problems.Add($"{name}: teams-post exited {done.ExitCode}");
                 continue;
             }
             if (!yes)
                 continue;
+            gate.Pass.Sent();
             var gone = Share.NotSharedWith(done.StandardOutput);
             foreach (var p in pieces)
                 Record(config, p, new SharedRecord(p.Key, "shareable", chat, stamp) { To = name, Edited = Edited(p), By = by, NotSharedWith = gone }, log);
@@ -517,6 +591,8 @@ public static partial class Shareable
 
         if (copy is not null)
         {
+            copyGate?.Pass.Say(output);
+            var copied = false;
             foreach (var p in pieces)
             {
                 if (Share.SharedEntries(PyStr.ReadText(p.Info.Path)).FirstOrDefault(e => e.StartsWith("shareable copy ", StringComparison.Ordinal)) is { } done)
@@ -543,9 +619,12 @@ public static partial class Shareable
                     problems.Add($"copy: {error.Message}");
                     continue;
                 }
+                copied = true;
                 Record(config, p, new SharedRecord(p.Key, "shareable", "", stamp) { To = "copy", Edited = Edited(p), By = by }, log);
                 output.WriteLine($"Copied to {into}; recorded: shareable copy {stamp}");
             }
+            if (copied)
+                copyGate?.Pass.Sent();
         }
         if (!yes)
             output.WriteLine("Previewed: nothing sent or copied. With --yes it's posted, copied and recorded.");

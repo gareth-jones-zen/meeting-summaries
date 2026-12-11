@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using BackgroundTools.Outbound;
 using ClaudeHeadless;
 using PyCompat;
 using WinBackground;
@@ -23,7 +24,8 @@ namespace MeetingSummaries;
 ///     meeting-summaries check-shares           the 15-minute check: finalised summaries' posts and shareable versions (1.7.0)
 ///     meeting-summaries shareable &lt;summary&gt;    draft a summary's shareable version (1.7.0)
 ///     meeting-summaries share shareable &lt;file&gt;... [--to NAME]... [--yes]   post shareable versions (1.7.0)
-///     meeting-summaries share-stats            the posted-unedited run, by series and kind (1.7.0)</summary>
+///     meeting-summaries share-stats            the posted-unedited run, by series and kind (1.7.0)
+///     meeting-summaries capabilities           what it honours: pause, outbound-guard (1.13.0)</summary>
 public static class Cli
 {
     /// <summary>From the build (Directory.Build.props, or the release's -p:Version from its tag).</summary>
@@ -31,7 +33,7 @@ public static class Cli
         .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(Cli).Assembly)?.InformationalVersion ?? "unknown";
 
     public const string Usage = """
-        usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats} ...
+        usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats,capabilities} ...
 
         meeting-summaries: a draft summary of each meeting transcript, written by Claude Code for you to review.
 
@@ -54,6 +56,8 @@ public static class Cli
             meeting-summaries share shareable <file>... [--to NAME]... [--message FILE] [--copy-to DIR] [--external] [--yes]
                                                      preview (or post) shareable versions with their PDF and
                                                      Markdown, one post per chat (the rule's shareable_to, or --to)
+                --allow-term ALIAS, --allow ID       with --yes, on any share: post despite one outbound guard
+                                                     finding, by hand and on the record (each repeatable)
             meeting-summaries shareable <summary> [--raise]
                                                      draft a finalised summary's shareable version now; --raise
                                                      raises it for review (or, on "auto", posts it)
@@ -61,16 +65,37 @@ public static class Cli
                                                      raise, post, or have the shareable version drafted
             meeting-summaries check-shares autostart on   run it every 15 minutes (off, status)
             meeting-summaries share-stats [--json]   posts made without an edit, in a row, by series and kind
+            meeting-summaries capabilities           what it honours, one a line: pause, outbound-guard
         """;
 
     private static int Bad(SummariesHost host, string message)
     {
-        host.Err.WriteLine("usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats} ...");
+        host.Err.WriteLine("usage: meeting-summaries [-h] [--version] [--config CONFIG] {config,draft,hook,check,dictation,autostart,run-queue,share,check-shares,shareable,share-stats,capabilities} ...");
         host.Err.WriteLine($"meeting-summaries: error: {message}");
         return 2;
     }
 
     public static int Run(IReadOnlyList<string> args, SummariesHost host)
+    {
+        try
+        {
+            return RunCommand(args, host);
+        }
+        finally
+        {
+            host.FlushRedacted();
+        }
+    }
+
+    /// <summary>1.13.0: from here on, the run's log, console and notifications have the need-to-know terms redacted to
+    /// their aliases (the outbound guard's tiers beside the settings); returns the log to use.</summary>
+    private static Action<string> Redacting(Config config, SummariesHost host, Action<string> log)
+    {
+        host.Redacting(text => Gates.Redact(config, text));
+        return line => log(Gates.Redact(config, line));
+    }
+
+    private static int RunCommand(IReadOnlyList<string> args, SummariesHost host)
     {
         string? configPath = null;
         var i = 0;
@@ -104,6 +129,8 @@ public static class Cli
         var rest = args.Skip(i + 1).ToList();
         switch (command)
         {
+            case "capabilities":
+                return rest.Count > 0 ? Bad(host, $"unrecognized arguments: {string.Join(' ', rest)}") : Gates.Capabilities(host.Out);
             case "config":
                 if (rest.Count > 0)
                     return Bad(host, $"unrecognized arguments: {string.Join(' ', rest)}");
@@ -135,7 +162,7 @@ public static class Cli
             case "draft":
                 break;
             default:
-                return Bad(host, $"argument command: invalid choice: '{command}' (choose from 'config', 'draft', 'hook', 'check', 'dictation', 'autostart', 'run-queue', 'share', 'check-shares', 'shareable', 'share-stats')");
+                return Bad(host, $"argument command: invalid choice: '{command}' (choose from 'config', 'draft', 'hook', 'check', 'dictation', 'autostart', 'run-queue', 'share', 'check-shares', 'shareable', 'share-stats', 'capabilities')");
         }
 
         string? transcriptArg = null, outArg = null;
@@ -163,7 +190,7 @@ public static class Cli
             host.Err.WriteLine(error.Message);
             return 2;
         }
-        var log = Logger.Create(config.LogFile, host.LogEcho, stampEcho: false);
+        var log = Redacting(config, host, Logger.Create(config.LogFile, host.LogEcho, stampEcho: false));
 
         if (command == "hook")
             return Hook(config, log, host);
@@ -269,7 +296,46 @@ public static class Cli
 
     private const string ShareUsage =
         "usage: meeting-summaries share summary <summary> [--yes] | share transcript <transcript> [--yes] [--external]"
-        + " | share shareable <file>... [--to NAME]... [--message FILE] [--copy-to DIR] [--external] [--yes]";
+        + " | share shareable <file>... [--to NAME]... [--message FILE] [--copy-to DIR] [--external] [--yes]"
+        + "; with --yes, --allow-term ALIAS and --allow ID (each repeatable)";
+
+    /// <summary>Takes --allow-term ALIAS and --allow ID (each repeatable; 1.13.0) out of the arguments: the owner's
+    /// overrides of the outbound guard's findings, for this post only. Null (and why) when one has no value.</summary>
+    private static Allowances? TakeAllowances(List<string> rest, out string? problem)
+    {
+        List<string> terms = [], ids = [];
+        problem = null;
+        for (var k = 0; k < rest.Count;)
+        {
+            var arg = rest[k];
+            var (into, flag) = arg == "--allow-term" || arg.StartsWith("--allow-term=", StringComparison.Ordinal) ? (terms, "--allow-term")
+                : arg == "--allow" || arg.StartsWith("--allow=", StringComparison.Ordinal) ? (ids, "--allow")
+                : (null, "");
+            if (into is null)
+            {
+                k++;
+                continue;
+            }
+            string? value;
+            if (arg.Length > flag.Length)
+            {
+                value = arg[(flag.Length + 1)..];
+                rest.RemoveAt(k);
+            }
+            else
+            {
+                value = k + 1 < rest.Count ? rest[k + 1] : null;
+                rest.RemoveRange(k, value is null ? 1 : 2);
+            }
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                problem = $"argument {flag}: expected {(flag == "--allow" ? "a finding's id (secret-1, draft, ...)" : "a need-to-know term's alias")}";
+                return null;
+            }
+            into.Add(value);
+        }
+        return Allowances.From(terms, ids);
+    }
 
     /// <summary>share summary &lt;summary&gt; [--yes]; share transcript &lt;transcript&gt; [--yes] [--external] (1.6.0);
     /// share shareable &lt;file&gt;... (1.7.0).</summary>
@@ -277,7 +343,11 @@ public static class Cli
     {
         if (rest.Count > 0 && rest[0] == "shareable")
             return ShareShareable(rest.Skip(1).ToList(), configPath, host);
+        if (TakeAllowances(rest, out var problem) is not { } allow)
+            return Bad(host, problem!);
         var yes = rest.Remove("--yes");
+        if (!allow.IsEmpty && !yes)
+            return Bad(host, "--allow-term and --allow go with --yes: preview first, then post with the override");
         var external = rest.Remove("--external");
         if (rest.Count != 2 || rest[0] is not ("summary" or "transcript") || rest[1].StartsWith('-') || (external && rest[0] == "summary"))
             return Bad(host, ShareUsage);
@@ -291,14 +361,16 @@ public static class Cli
             host.Err.WriteLine(error.Message);
             return 2;
         }
-        var log = Logger.Create(config.LogFile, null, stampEcho: false);
+        var log = Redacting(config, host, Logger.Create(config.LogFile, null, stampEcho: false));
         return rest[0] == "transcript"
-            ? Share.TranscriptOnRequest(config, rest[1], yes, external, log, host)
-            : Share.Summary(config, rest[1], yes, log, host);
+            ? Share.TranscriptOnRequest(config, rest[1], yes, external, log, host, allow)
+            : Share.Summary(config, rest[1], yes, log, host, allow);
     }
 
     private static int ShareShareable(List<string> rest, string? configPath, SummariesHost host)
     {
+        if (TakeAllowances(rest, out var problem) is not { } allow)
+            return Bad(host, problem!);
         var files = new List<string>();
         var to = new List<string>();
         string? message = null, copyTo = null;
@@ -339,12 +411,14 @@ public static class Cli
         }
         if (files.Count == 0)
             return Bad(host, ShareUsage);
+        if (!allow.IsEmpty && !yes)
+            return Bad(host, "--allow-term and --allow go with --yes: preview first, then post with the override");
         if (LoadFor(configPath, host) is not { } config)
             return 2;
-        var log = Logger.Create(config.LogFile, null, stampEcho: false);
+        var log = Redacting(config, host, Logger.Create(config.LogFile, null, stampEcho: false));
         try
         {
-            return Shareable.Post(config, files, to, message is null ? null : PyPath.Resolve(message), copyTo, external, yes, log, host);
+            return Shareable.Post(config, files, to, message is null ? null : PyPath.Resolve(message), copyTo, external, yes, log, host, allow);
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
         {
@@ -378,7 +452,7 @@ public static class Cli
                 return 2;
             if (autostart)
                 return ShareChecks.Autostart(rest[1], c, host);
-            var log = Logger.Create(c.LogFile, host.LogEcho, stampEcho: false);
+            var log = Redacting(c, host, Logger.Create(c.LogFile, host.LogEcho, stampEcho: false));
             try
             {
                 // A pass just after a wake or logon that fails on a file lock, the network or the sign-in is tried
@@ -403,7 +477,7 @@ public static class Cli
             return Bad(host, "usage: meeting-summaries shareable <summary> [--raise]");
         if (LoadFor(configPath, host) is not { } config)
             return 2;
-        var draftLog = Logger.Create(config.LogFile, host.LogEcho, stampEcho: false);
+        var draftLog = Redacting(config, host, Logger.Create(config.LogFile, host.LogEcho, stampEcho: false));
         try
         {
             return Shareable.Draft(config, rest[0], raise, draftLog, host);

@@ -11,8 +11,32 @@ namespace MeetingSummaries;
 /// writes, Claude, the seat's queue, notifications, the date, and the programs it starts.</summary>
 public sealed class SummariesHost
 {
-    public TextWriter Out { get; init; } = Console.Out;
-    public TextWriter Err { get; init; } = Console.Error;
+    private TextWriter output = Console.Out, error = Console.Error;
+    private Action<string, IReadOnlyList<string>> notify = Toast.Notify;
+
+    public TextWriter Out { get => output; init => output = value; }
+    public TextWriter Err { get => error; init => error = value; }
+
+    /// <summary>From here on, every line written to Out and Err, and every notification, is redacted first (1.13.0:
+    /// the need-to-know terms become their aliases). Flush the writers at the end (FlushRedacted).</summary>
+    public void Redacting(Func<string, string> redact)
+    {
+        if (output is RedactingWriter)
+            return;
+        output = new RedactingWriter(output, redact);
+        error = new RedactingWriter(error, redact);
+        var plain = notify;
+        notify = (title, lines) => plain(redact(title), lines.Select(redact).ToList());
+    }
+
+    /// <summary>Writes out what's left of a line in the redacting writers.</summary>
+    public void FlushRedacted()
+    {
+        if (output is RedactingWriter)
+            output.Flush();
+        if (error is RedactingWriter)
+            error.Flush();
+    }
 
     /// <summary>Where log lines are echoed, as typed (the console exe: stdout; the background exe: nowhere).</summary>
     public TextWriter? LogEcho { get; init; }
@@ -30,7 +54,7 @@ public sealed class SummariesHost
     }
 
     public JobQueue Queue { get; init; } = JobQueue.Default;
-    public Action<string, IReadOnlyList<string>> Notify { get; init; } = Toast.Notify;
+    public Action<string, IReadOnlyList<string>> Notify { get => notify; init => notify = value; }
     public Func<DateTime> Today { get; init; } = () => DateTime.Today;
     public Func<DateTime> Now { get; init; } = () => DateTime.Now;
 
