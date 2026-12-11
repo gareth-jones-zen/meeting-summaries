@@ -105,11 +105,17 @@ public static partial class Shareable
                 : "",
             ["context"] = config.Context.Count > 0 ? $"Also read, for who people are and their roles: {string.Join(", ", config.Context)}.\n" : "",
             ["ledger"] = config.Ledger is { } ledger ? $"The Settled answers in {config.Relative(ledger)} are {config.Owner}'s own: treat them as fact.\n" : "",
-            ["style"] = config.ShareStyle is { } style
-                ? $"\nThe owner's rules for what's shared. Where they differ from the above, they win:\n\n{PyStr.Strip(PyStr.ReadText(style))}\n"
-                : "",
+            ["style"] = config.ShareStyle is { } style ? ShareStyleBlock(style) : "",
         };
         return Regex.Replace(PromptText.Replace("\r\n", "\n"), @"\{(\w+)\}", m => values.TryGetValue(m.Groups[1].Value, out var v) ? v : m.Value);
+    }
+
+    /// <summary>share_style in its tiers (1.12.0), introduced: one tier exactly as before tiers; more than one composed
+    /// under Tiers' headings. None at all (removed since the settings were read) is FileNotFoundException, as before.</summary>
+    private static string ShareStyleBlock(string path)
+    {
+        var tiers = Styles.Find(path) ?? throw new FileNotFoundException($"share_style names a file that isn't there: {path}", path);
+        return Styles.Block("The owner's rules for what's shared", "The rules for what's shared", Styles.Text(tiers), tiers.Count > 1);
     }
 
     /// <summary>Claude's reply as (the file, what it left out). The file starts at its "# " heading (any frontmatter or

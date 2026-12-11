@@ -18,7 +18,8 @@ public sealed class ConfigError(string message, bool missing = false) : Exceptio
 ///     model = "opus"
 ///     owner = "You"                     # the label on "For review" questions only you can answer
 ///     template = "templates/summary.md" # optional: the summary's shape (relative to workspace)
-///     style = "summary-style.md"        # optional: your house rules, read into the prompt (relative to this file)
+///     style = "summary-style.md"        # optional: your house rules, read into the prompt (relative to this file),
+///                                       # with their tiers (summary-style.kit.md, any summary-style.<org>.md)
 ///     context = ["people.md"]           # optional: files Claude reads for who people are (relative to workspace)
 ///     ledger = "review-ledger.md"       # optional: questions asked and answers given, so none is asked twice
 ///     include = ["meetings/**"]         # optional: which transcripts `hook` drafts (globs, relative to workspace)
@@ -80,10 +81,15 @@ public sealed class Config
     public string Model { get; init; } = "opus";
     public string Owner { get; init; } = "You";
     public string? TemplateFile { get; init; }
+    /// <summary>style's text: its one tier as read, or its tiers composed (Styles.Text).</summary>
     public string Style { get; init; } = "";
 
+    /// <summary>Whether style came in more than one tier (1.12.0): the prompt then says they come lowest precedence first.</summary>
+    public bool StyleTiered { get; init; }
+
     /// <summary>share_style (1.7.0): the owner's rules for a shareable version (what goes in, what stays out, voice),
-    /// with their Learnings; read when a shareable version is drafted. Null: the tool's own rules only.</summary>
+    /// with their Learnings; read, with its tiers (1.12.0), when a shareable version is drafted. The owner's path, which
+    /// may be missing when a tier of it exists. Null: the tool's own rules only.</summary>
     public string? ShareStyle { get; init; }
     public IReadOnlyList<string> Context { get; init; } = [];
     public string? Ledger { get; init; }
@@ -197,13 +203,15 @@ public sealed class Config
         var workspace = PathValue(Text("workspace", "."), folder, env);
         if (!Directory.Exists(workspace))
             throw new ConfigError($"workspace in {full} isn't a folder: {workspace}");
+        // style (and share_style) is found in its tiers (1.12.0): the owner's file may be missing when a base exists.
         var style = "";
+        var styleTiered = false;
         if (Truthy("style"))
         {
             var stylePath = PathValue(Text("style", ""), folder, env);
-            if (!File.Exists(stylePath))
-                throw new ConfigError($"style in {full} names a file that isn't there: {stylePath}");
-            style = PyStr.ReadText(stylePath);
+            var tiers = Styles.Find(stylePath) ?? throw new ConfigError($"style in {full} names a file that isn't there: {stylePath}");
+            style = Styles.Text(tiers);
+            styleTiered = tiers.Count > 1;
         }
         ReviewQueue.ReviewSettings? review = null;
         if (raw.TryGetValue("review", out var reviewSection))
@@ -254,7 +262,7 @@ public sealed class Config
         if (Truthy("share_style"))
         {
             shareStyle = PathValue(Text("share_style", ""), folder, env);
-            if (!File.Exists(shareStyle))
+            if (Styles.Find(shareStyle) is null)
                 throw new ConfigError($"share_style in {full} names a file that isn't there: {shareStyle}");
         }
         if ((raise.Count > 0 || Truthy("raise_transcripts")) && review is null)
@@ -273,6 +281,7 @@ public sealed class Config
             Sharing = sharing,
             TemplateFile = Truthy("template") ? PathValue(Text("template", ""), workspace, env) : null,
             Style = style,
+            StyleTiered = styleTiered,
             ShareStyle = shareStyle,
             Context = List("context", []),
             Ledger = Truthy("ledger") ? PathValue(Text("ledger", ""), workspace, env) : null,

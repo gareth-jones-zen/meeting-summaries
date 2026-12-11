@@ -5,7 +5,7 @@ namespace MeetingSummaries;
 
 /// <summary>The drafting prompt: the tool's own rules, then the settings' house rules, which win where they differ.
 /// The Python version's prompt until 1.11.0, which made earlier summaries context only, deferred the headings to the
-/// template and house rules, and added the action test.</summary>
+/// template and house rules, and added the action test. The house rules come in tiers since 1.12.0 (Styles).</summary>
 public static partial class Prompt
 {
     [GeneratedRegex(@"\{(\w+)\}", RegexOptions.CultureInvariant)]
@@ -36,7 +36,7 @@ public static partial class Prompt
             ["ledger"] = config.Ledger is { } ledger
                 ? Format(PromptText.Ledger, new Dictionary<string, string> { ["owner"] = config.Owner, ["ledger"] = config.Relative(ledger) })
                 : "",
-            ["style"] = config.Style.Length > 0 ? $"\nHouse rules. Where they differ from the above, they win:\n\n{PyStr.Strip(config.Style)}\n" : "",
+            ["style"] = config.Style.Length > 0 ? Styles.Block("House rules", "House rules", config.Style, config.StyleTiered) : "",
         });
         if (transcripts.Count > 1)
             text += "\n\nThis meeting was split across recordings. Read every part; write one summary for the whole " +

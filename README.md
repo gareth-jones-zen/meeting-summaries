@@ -69,7 +69,7 @@ workspace = "~/Documents/Meetings"   # where your transcripts are; Claude reads 
 owner = "Alex"                       # the label on the questions only you can answer
 model = "opus"
 template = "templates/summary.md"    # optional: your summary's shape
-style = "summary-style.md"           # optional: your house rules (beside this file)
+style = "summary-style.md"           # optional: your house rules (beside this file; in tiers, see below)
 context = ["people.md"]              # optional: files that say who people are
 ledger = "review-ledger.md"          # optional: see below
 include = ["**"]                     # which transcripts the hook drafts
@@ -89,6 +89,17 @@ repo = "."                           # the repository's top (relative to this fi
 how to spell people's names, which labels you use. They're added to the tool's own rules and win
 where they differ. **The headings come from `template` and `style`** (since 1.11.0): the tool's own list
 (Purpose, Key points, Decisions, Actions, Open questions, Transcript notes) is used only when neither gives one.
+
+**`style` and `share_style` come in tiers.** Beside `summary-style.md` the tool also reads `summary-style.kit.md` (a
+kit's base, replaced when the kit updates) and any `summary-style.<org>.md` (an organisation's layer, such as
+`summary-style.acme.md`), in that order, then your own `summary-style.md` last; `share_style` the same. Your file may be
+missing when a base exists; a name with no file and no tier at all is a settings error. **With one file, the prompt
+carries it exactly as written.** With more than one, they go in the same place, introduced as coming in tiers, lowest
+precedence first, each under a fixed heading (`## The kit's base rules`, `## The organisation's rules`, then `## The
+owner's rules: where they differ from anything above, these win. ...`), so yours win over the base's and the
+organisation's, and all of them over the tool's own. Copies beside a file (`.new`, `.local`, `.old`, `.bak`,
+`.pre-tiers`, `summary-style.md.new`) are never tiers. The reader is background-tools-lib's `Tiers`; `share_style` is
+read each time a shareable version is drafted, so a tier added later is picked up without a restart.
 
 ## What a draft looks like, and why
 
@@ -367,7 +378,7 @@ is `"off"`. Nothing changes until you change a value.
 
 ```toml
 pdf = ['%LOCALAPPDATA%/Programs/doc-filer/doc-filer.exe', 'pdf']   # markdown to PDF, for the shareable version's PDF
-share_style = "share-style.md"         # your rules for what a shareable version keeps and leaves out (beside this file)
+share_style = "share-style.md"         # your rules for what a shareable version keeps and leaves out (beside this file; in tiers, as style)
 shareable_folder = "comms/shares"      # where shareable and attendee versions go, mirroring each summary's path (the default)
 shareable_message = "Hi all, a summary of {title} ({day}), with a TL;DR at the top; PDF and Markdown attached."   # the default
 
