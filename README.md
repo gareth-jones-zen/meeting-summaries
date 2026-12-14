@@ -520,7 +520,10 @@ your edits can be read back:
   drafted: Weekly sync 2026-11-12", "Shareable version drafted: ..."; "Written automatically by meeting-summaries" and
   your trailers; pushed with `push = true`), so what you change before posting is the diff against that commit.
   Nothing else is swept in; posting commits nothing (the summary's `shared:` line is left for you). Without `[git]`,
-  with `commit = false`, or in a folder that isn't a repository's top, nothing is committed.
+  with `commit = false`, or in a folder that isn't a repository's top, nothing is committed. A repository a sync
+  client (OneDrive) has rolled back is refused too (1.13.1, background-tools-lib's `SyncRollback`): the version is
+  written but not committed, and the log says "git: not committing: ..."; repair it first (`right-hand repair-git`
+  where the kit is installed).
 - **Attendee versions from before 1.9.0** stay in `share_folder`: one already posted is still never posted again (the
   summary's `shared:` line says so) and is corrected there with `teams-post edit`; one raised and not posted yet is
   posted from there, as you left it.
